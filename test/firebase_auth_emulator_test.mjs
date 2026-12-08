@@ -183,6 +183,10 @@ if (withStorage) {
   await upload(studentToken, 200);
   await upload(studentToken, 200); // Retrying an upload reuses the staged object.
   await fetchAttachment(instructorToken, 403); // A staged file has no booking yet.
+
+  await commit('owner', [write(`users/${student.id}`, { active: false }, ['active'])]);
+  await upload(studentToken, 403); // An existing token cannot stage files after deactivation.
+  await commit('owner', [write(`users/${student.id}`, { active: true }, ['active'])]);
 }
 
 await commit(studentToken, [
@@ -256,6 +260,10 @@ assert.equal(studentRecord.fields.text, undefined);
 if (withStorage) {
   assert.equal(studentRecord.fields.attachmentPath.stringValue, attachmentPath);
   await fetchAttachment(await signIn(instructor), 200);
+  await commit('owner', [write(`users/${instructor.id}`, { active: false }, ['active'])]);
+  await fetchAttachment(instructorToken, 403);
+  await commit('owner', [write(`users/${instructor.id}`, { active: true }, ['active'])]);
+  await fetchAttachment(instructorToken, 200); // The original bytes remain available after restoration.
 }
 assert.equal((await read(await signIn(instructor), notesPath)).fields.text.stringValue, notes);
 await read(studentToken, notesPath, 403);

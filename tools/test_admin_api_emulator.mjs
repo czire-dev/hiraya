@@ -12,6 +12,7 @@ const firestoreEmulator = process.env.FIRESTORE_EMULATOR_URL
   ?? 'http://127.0.0.1:8080/v1';
 const documents = `projects/${PROJECT_ID}/databases/(default)/documents`;
 const testId = randomUUID();
+const studentProgram = 'BS in Accountancy (BSA)';
 
 async function request(url, { method = 'GET', token, body } = {}) {
   const response = await fetch(url, {
@@ -57,7 +58,7 @@ function firestoreWrite(path, data) {
   };
 }
 
-async function seed(adminUid, studentUid) {
+async function seed(adminUid, studentUid, instructorUid) {
   const response = await request(`${firestoreEmulator}/${documents}:commit`, {
     method: 'POST',
     token: 'owner',
@@ -67,19 +68,26 @@ async function seed(adminUid, studentUid) {
         firestoreWrite(`users/admin-fixture`, {
           name: 'Test Admin',
           role: 'admin',
-          department: 'Testing',
+          department: 'administration',
           active: true,
         }),
         firestoreWrite(`authProfiles/${studentUid}`, { profileId: 'student-fixture' }),
         firestoreWrite(`users/student-fixture`, {
           name: 'Test Student',
           role: 'student',
-          department: 'Testing',
+          department: 'BS Information Technology',
           active: true,
         }),
+        firestoreWrite(`authProfiles/${instructorUid}`, { profileId: 'instructor-fixture' }),
         firestoreWrite('users/instructor-fixture', {
           name: 'Test Instructor',
           role: 'instructor',
+          active: true,
+        }),
+        firestoreWrite('users/legacy-student-fixture', {
+          name: 'Legacy Student',
+          role: 'student',
+          department: 'Old program',
           active: true,
         }),
         firestoreWrite(`bookings/completed-${testId}`, {
@@ -90,6 +98,16 @@ async function seed(adminUid, studentUid) {
         }),
         firestoreWrite(`sessionNotes/completed-${testId}`, {
           text: 'Private instructor session notes.',
+        }),
+        firestoreWrite(`bookings/student-history-${testId}`, {
+          studentId: 'student-fixture',
+          instructorId: 'instructor-fixture',
+          slotId: 'completed-slot',
+          status: 'completed',
+          attachmentPath: `bookingAttachments/${studentUid}/student-history-${testId}`,
+        }),
+        firestoreWrite(`sessionNotes/student-history-${testId}`, {
+          text: 'Preserve the consultation history.',
         }),
       ],
     },
@@ -161,17 +179,58 @@ async function startMailgunStub() {
   return { server, messages, url: `http://127.0.0.1:${address.port}` };
 }
 
+async function startAuthProxy() {
+  const origin = new URL(authEmulator).origin;
+  let blockedUid;
+  const server = createServer(async (incoming, outgoing) => {
+    try {
+      const chunks = [];
+      for await (const chunk of incoming) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      if (blockedUid && incoming.url.endsWith('/accounts:update') &&
+          JSON.parse(body).localId === blockedUid) {
+        outgoing.writeHead(400, { 'Content-Type': 'application/json' });
+        outgoing.end(JSON.stringify({ error: { message: 'INVALID_ID_TOKEN' } }));
+        return;
+      }
+      const response = await fetch(`${origin}${incoming.url}`, {
+        method: incoming.method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(incoming.headers.authorization ? { Authorization: incoming.headers.authorization } : {}),
+        },
+        body: body.length ? body : undefined,
+      });
+      outgoing.writeHead(response.status, { 'Content-Type': 'application/json' });
+      outgoing.end(await response.text());
+    } catch (error) {
+      outgoing.destroy(error);
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return {
+    server,
+    host: `127.0.0.1:${server.address().port}`,
+    blockUpdatesFor: (uid) => { blockedUid = uid; },
+  };
+}
+
 const admin = await createAuthUser(`admin-${testId}@hiraya.test`, 'Admin-Test-Password-1!');
 const student = await createAuthUser(`student-${testId}@hiraya.test`, 'Student-Test-Password-1!');
-await seed(admin.localId, student.localId);
+const instructor = await createAuthUser(`instructor-${testId}@hiraya.test`, 'Instructor-Test-Password-1!');
+await seed(admin.localId, student.localId, instructor.localId);
 
 const port = await choosePort();
 const apiUrl = `http://127.0.0.1:${port}`;
 const mailgun = await startMailgunStub();
+const authProxy = await startAuthProxy();
 const api = spawn(process.execPath, [fileURLToPath(new URL('./admin_api.mjs', import.meta.url))], {
   env: {
     ...process.env,
-    FIREBASE_AUTH_EMULATOR_HOST: new URL(authEmulator).host,
+    FIREBASE_AUTH_EMULATOR_HOST: authProxy.host,
     FIRESTORE_EMULATOR_HOST: new URL(firestoreEmulator).host,
     FIREBASE_PROJECT_ID: PROJECT_ID,
     PORT: String(port),
@@ -202,7 +261,11 @@ try {
     const response = await updateMember({ profileId: 'student-fixture', name: 'Rejected', ...forbiddenFields });
     assert.equal(response.status, 400, 'Unsupported fields must reject the whole update.');
   }
-  for (const invalidFields of [{ name: ' ' }, { name: 'a'.repeat(121) }, { department: null }, { department: 'a'.repeat(121) }]) {
+  for (const invalidFields of [
+    { name: ' ' }, { name: 'a'.repeat(121) }, { department: null }, { department: '' },
+    { department: ' ' }, { department: 'Free text' }, { department: 'IT Department' },
+    { department: 'IT & Engineering' }, { department: 'BS Information Technology' },
+  ]) {
     assert.equal((await updateMember({ profileId: 'student-fixture', ...invalidFields })).status, 400);
   }
   assert.equal((await updateMember({ profileId: 'student-fixture' })).status, 400);
@@ -210,13 +273,15 @@ try {
   assert.equal((await updateMember({ profileId: `missing-${testId}`, name: 'Missing' })).status, 404);
   assert.deepEqual(await readMember('student-fixture'), originalStudent);
 
-  const studentEdit = { profileId: 'student-fixture', department: '  Science  ' };
+  assert.equal((await updateMember({ profileId: 'student-fixture', name: 'Updated Student' })).status, 200);
+  assert.equal((await readMember('student-fixture')).data.fields.department.stringValue, 'BS Information Technology');
+  const studentEdit = { profileId: 'student-fixture', department: studentProgram };
   assert.deepEqual(await updateMember(studentEdit), { status: 200, data: { profileId: 'student-fixture' } });
   const updatedStudent = await readMember('student-fixture');
   assert.equal(updatedStudent.status, 200);
   assert.equal(updatedStudent.data.name, originalStudent.data.name);
   assert.deepEqual(updatedStudent.data.fields, firestoreFields({
-    name: 'Test Student', role: 'student', department: 'Science', active: true,
+    name: 'Updated Student', role: 'student', department: studentProgram, active: true,
   }));
   assert.deepEqual(await readMember('admin-fixture'), originalAdmin, 'Only the selected profile should change.');
   assert.equal((await updateMember(studentEdit)).status, 200);
@@ -224,18 +289,84 @@ try {
 
   assert.equal((await updateMember({ profileId: 'admin-fixture', name: '  Updated Admin  ' })).status, 200);
   assert.deepEqual((await readMember('admin-fixture')).data.fields, firestoreFields({
-    name: 'Updated Admin', role: 'admin', department: 'Testing', active: true,
+    name: 'Updated Admin', role: 'admin', department: 'administration', active: true,
   }));
+  assert.equal((await updateMember({ profileId: 'admin-fixture', department: 'IT Department' })).status, 400);
   const originalInstructor = await readMember('instructor-fixture');
   assert.equal(originalInstructor.status, 200);
-  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: '' })).status, 200);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: '' })).status, 400);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', name: 'Updated Instructor' })).status, 400);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: studentProgram })).status, 400);
   assert.deepEqual(await readMember('instructor-fixture'), originalInstructor);
-  assert.equal((await updateMember({ profileId: 'instructor-fixture', name: 'Updated Instructor', department: 'Arts' })).status, 200);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', name: 'Updated Instructor', department: 'Arts & Sciences' })).status, 200);
   assert.deepEqual((await readMember('instructor-fixture')).data.fields, firestoreFields({
-    name: 'Updated Instructor', role: 'instructor', department: 'Arts', active: true,
+    name: 'Updated Instructor', role: 'instructor', department: 'Arts & Sciences', active: true,
   }));
-  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: ' ' })).status, 200);
-  assert.equal((await readMember('instructor-fixture')).data.fields.department.stringValue, '');
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', name: 'Instructor Rename' })).status, 200);
+  assert.equal((await updateMember({ profileId: 'legacy-student-fixture', name: 'Rejected' })).status, 400);
+  assert.equal((await readMember('legacy-student-fixture')).data.fields.department.stringValue, 'Old program');
+  assert.equal((await updateMember({ profileId: 'legacy-student-fixture', department: studentProgram })).status, 200);
+
+  const changeStatus = (action, profileId, token = admin.idToken) =>
+    request(`${apiUrl}/api/members/${action}`, { method: 'POST', token, body: { profileId } });
+  const signInStudent = () => request(`${authEmulator}/accounts:signInWithPassword?key=demo-api-key`, {
+    method: 'POST',
+    body: { email: student.email, password: 'Student-Test-Password-1!', returnSecureToken: true },
+  });
+  const studentHistoryPath = `${firestoreEmulator}/${documents}/bookings/student-history-${testId}`;
+  const studentNotesPath = `${firestoreEmulator}/${documents}/sessionNotes/student-history-${testId}`;
+  const originalHistory = await request(studentHistoryPath, { token: student.idToken });
+  const originalNotes = await request(studentNotesPath, { token: instructor.idToken });
+  assert.equal(originalHistory.status, 200);
+  assert.equal(originalNotes.status, 200);
+  assert.equal((await changeStatus('deactivate', 'admin-fixture', student.idToken)).status, 403);
+  assert.equal((await changeStatus('restore', 'admin-fixture', student.idToken)).status, 403);
+  assert.equal((await changeStatus('deactivate', 'admin-fixture')).status, 403, 'The sole admin must remain active.');
+  assert.equal((await readMember('admin-fixture')).data.fields.active.booleanValue, true);
+
+  authProxy.blockUpdatesFor(student.localId);
+  assert.equal((await changeStatus('deactivate', 'student-fixture')).status, 500);
+  const pendingDeactivation = (await readMember('student-fixture')).data.fields;
+  assert.equal(pendingDeactivation.active.booleanValue, false);
+  assert.equal(pendingDeactivation.accountStatusChange.stringValue, 'deactivate');
+  assert.equal((await request(studentHistoryPath, { token: student.idToken })).status, 403);
+  assert.equal((await changeStatus('restore', 'student-fixture')).status, 409);
+  authProxy.blockUpdatesFor(undefined);
+  assert.deepEqual(await changeStatus('deactivate', 'student-fixture'), {
+    status: 200, data: { profileId: 'student-fixture', active: false },
+  });
+  assert.equal((await changeStatus('deactivate', 'student-fixture')).status, 200);
+  const inactiveDirectory = await request(`${firestoreEmulator}/${documents}/users`, { token: admin.idToken });
+  const inactive = inactiveDirectory.data.documents.filter((doc) => doc.fields.active?.booleanValue === false);
+  assert.ok(inactive.some((doc) => doc.name.endsWith('/users/student-fixture')));
+  assert.ok(!inactive.some((doc) => doc.name.endsWith('/users/instructor-fixture')));
+  assert.equal((await readMember('student-fixture')).data.fields.accountStatusChange, undefined);
+  assert.equal((await request(studentHistoryPath, { token: student.idToken })).status, 403);
+  const blockedSignIn = await signInStudent();
+  assert.equal(blockedSignIn.status, 400);
+  assert.equal(blockedSignIn.data.error.message, 'USER_DISABLED');
+
+  authProxy.blockUpdatesFor(student.localId);
+  assert.equal((await changeStatus('restore', 'student-fixture')).status, 500);
+  const pendingRestore = (await readMember('student-fixture')).data.fields;
+  assert.equal(pendingRestore.active.booleanValue, false);
+  assert.equal(pendingRestore.accountStatusChange.stringValue, 'restore');
+  assert.equal((await changeStatus('deactivate', 'student-fixture')).status, 409);
+  authProxy.blockUpdatesFor(undefined);
+  assert.deepEqual(await changeStatus('restore', 'student-fixture'), {
+    status: 200, data: { profileId: 'student-fixture', active: true },
+  });
+  assert.equal((await changeStatus('restore', 'student-fixture')).status, 200);
+  assert.deepEqual((await readMember('student-fixture')).data.fields, updatedStudent.data.fields);
+  const restoredStudent = await signInStudent();
+  assert.equal(restoredStudent.status, 200);
+  assert.equal(restoredStudent.data.localId, student.localId);
+  assert.deepEqual(await request(studentHistoryPath, { token: restoredStudent.data.idToken }), originalHistory);
+
+  assert.equal((await changeStatus('deactivate', 'instructor-fixture')).status, 200);
+  assert.equal((await request(studentNotesPath, { token: instructor.idToken })).status, 403);
+  assert.equal((await changeStatus('restore', 'instructor-fixture')).status, 200);
+  assert.deepEqual(await request(studentNotesPath, { token: instructor.idToken }), originalNotes);
 
   const completedBooking = await request(
     `${firestoreEmulator}/${documents}/bookings/completed-${testId}`,
@@ -270,6 +401,20 @@ try {
   );
   assert.equal(adminSessionNotes.status, 403, 'Admin monitoring must not expose instructor session notes.');
 
+  for (const [role, department] of [
+    ['student', undefined], ['student', ''], ['student', 'Free text'],
+    ['student', 'IT Department'], ['student', 'IT & Engineering'],
+    ['instructor', studentProgram], ['instructor', ''],
+    ['admin', undefined], ['admin', 'IT Department'],
+  ]) {
+    const endpoint = role === 'admin' ? '/api/admins' : '/api/members';
+    const invalid = await request(`${apiUrl}${endpoint}`, {
+      method: 'POST', token: admin.idToken,
+      body: { name: 'Invalid Department', email: `invalid-${testId}@hiraya.test`, role, department },
+    });
+    assert.equal(invalid.status, 400, `Invalid ${role} department must be rejected.`);
+  }
+
   const created = await request(`${apiUrl}/api/members`, {
     method: 'POST',
     token: admin.idToken,
@@ -277,6 +422,7 @@ try {
       name: 'Provisioned Test Member',
       email: `member-${testId}@hiraya.test`,
       role: 'student',
+      department: studentProgram,
     },
   });
   assert.equal(created.status, 201, `Admin member creation failed: ${JSON.stringify(created.data)}`);
@@ -298,7 +444,8 @@ try {
     body: {
       name: 'Mailgun Failure Test Member',
       email: `mailgun-failure-${testId}@hiraya.test`,
-      role: 'student',
+      role: 'instructor',
+      department: 'IT Department',
     },
   });
   assert.equal(mailgunFailure.status, 201, 'Member provisioning should finish if Mailgun is unavailable.');
@@ -311,6 +458,7 @@ try {
   );
   assert.equal(profile.status, 200);
   assert.equal(profile.data.fields.role.stringValue, 'student');
+  assert.equal(profile.data.fields.department.stringValue, studentProgram);
   assert.equal(profile.data.fields.active.booleanValue, true);
 
   const authProfile = await findAuthProfile(created.data.profileId);
@@ -323,6 +471,7 @@ try {
       name: 'Duplicate Test Member',
       email: `member-${testId}@hiraya.test`,
       role: 'student',
+      department: studentProgram,
     },
   });
   assert.equal(duplicate.status, 409, 'Duplicate Auth emails must be rejected.');
@@ -334,6 +483,7 @@ try {
       name: 'Duplicate Test Member',
       email: `MEMBER-${testId}@Hiraya.Test`,
       role: 'instructor',
+      department: 'IT Department',
     },
   });
   assert.equal(caseDuplicate.status, 409, 'Duplicate emails must be rejected regardless of letter case.');
@@ -377,10 +527,11 @@ try {
     token: admin.idToken,
   });
   assert.equal(reloadedDirectory.status, 200, 'Admin must be able to reload the member directory.');
-  assert.ok(
-    reloadedDirectory.data.documents?.some((document) => document.name.endsWith(`/users/${created.data.profileId}`)),
-    'Reloaded member directory must include the new member.',
-  );
+  const reloadedMembers = reloadedDirectory.data.documents;
+  for (const id of ['student-fixture', created.data.profileId]) {
+    const member = reloadedMembers.find((document) => document.name.endsWith(`/users/${id}`));
+    assert.equal(member?.fields.department.stringValue, studentProgram, 'Reloaded directory must show the saved program.');
+  }
 
   const forbidden = await request(`${apiUrl}/api/members`, {
     method: 'POST',
@@ -389,6 +540,7 @@ try {
       name: 'Unauthorized Member',
       email: `unauthorized-${testId}@hiraya.test`,
       role: 'student',
+      department: studentProgram,
     },
   });
   assert.equal(forbidden.status, 403, 'Non-admins must not be able to provision users.');
@@ -399,6 +551,7 @@ try {
     body: {
       name: 'Provisioned Test Admin',
       email: `new-admin-${testId}@hiraya.test`,
+      department: 'Administration',
     },
   });
   assert.equal(createdAdmin.status, 201, `Admin creation failed: ${JSON.stringify(createdAdmin.data)}`);
@@ -408,6 +561,7 @@ try {
   );
   assert.equal(adminProfile.status, 200);
   assert.equal(adminProfile.data.fields.role.stringValue, 'admin');
+  assert.equal(adminProfile.data.fields.department.stringValue, 'Administration');
   assert.equal(mailgun.messages.length, 3, 'Member and admin provisioning should each attempt delivery.');
 
   const memberRouteAdminAttempt = await request(`${apiUrl}/api/members`, {
@@ -421,7 +575,35 @@ try {
   });
   assert.equal(memberRouteAdminAttempt.status, 400, 'Admin accounts must use the separate admin endpoint.');
 
-  console.log('Admin API emulator checks passed: profile edits and access restrictions, booking access, member linking and password setup, admin session retained, duplicate rejection, and restricted admin creation.');
+  const secondId = createdAdmin.data.profileId;
+  assert.equal((await changeStatus('deactivate', secondId)).status, 200);
+  assert.equal((await changeStatus('restore', secondId)).status, 200);
+  const secondPassword = 'Another-Admin-Password-1!';
+  const secondEmail = createdAdmin.data.email;
+  const secondReset = await request(`${authEmulator}/accounts:resetPassword?key=demo-api-key`, {
+    method: 'POST',
+    body: { oobCode: new URL(createdAdmin.data.passwordResetLink).searchParams.get('oobCode'), newPassword: secondPassword },
+  });
+  assert.equal(secondReset.status, 200);
+  const secondAdmin = await request(`${authEmulator}/accounts:signInWithPassword?key=demo-api-key`, {
+    method: 'POST', body: { email: secondEmail, password: secondPassword, returnSecureToken: true },
+  });
+  assert.equal(secondAdmin.status, 200);
+
+  const results = await Promise.all([
+    changeStatus('deactivate', secondId),
+    changeStatus('deactivate', 'admin-fixture', secondAdmin.data.idToken),
+  ]);
+  assert.equal(results.filter(({ status }) => status === 200).length, 1, 'Only one concurrent admin deactivation can succeed.');
+  const winner = results[0].status === 200 ? admin.idToken : secondAdmin.data.idToken;
+  const loserId = results.find(({ status }) => status === 200).data.profileId;
+  const activeAdmins = await request(`${firestoreEmulator}/${documents}/users`, { token: winner });
+  assert.equal(activeAdmins.status, 200);
+  assert.equal(activeAdmins.data.documents.filter(({ fields }) =>
+    fields.role.stringValue === 'admin' && fields.active.booleanValue === true).length, 1);
+  assert.equal((await changeStatus('restore', loserId, winner)).status, 200);
+
+  console.log('Admin API emulator checks passed: edits, access restrictions, deactivation and restoration, history preservation, partial failure retries, concurrent admin protection, and provisioning.');
 } finally {
   if (api.exitCode === null) {
     api.kill();
@@ -429,5 +611,8 @@ try {
   }
   await new Promise((resolve, reject) =>
     mailgun.server.close((error) => error ? reject(error) : resolve()),
+  );
+  await new Promise((resolve, reject) =>
+    authProxy.server.close((error) => error ? reject(error) : resolve()),
   );
 }

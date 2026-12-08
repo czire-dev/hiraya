@@ -8,14 +8,21 @@ service firebase.storage {
       function booking() {
         return /databases/(default)/documents/bookings/$(bookingId);
       }
+      function user(id) {
+        return /databases/(default)/documents/users/$(id);
+      }
+      function activeProfile(id) {
+        return firestore.get(user(id)).data.get('active', true) == true;
+      }
       function stagedByOwner() {
         return request.auth != null && request.auth.uid == ownerUid
-          && firestore.exists(profile(ownerUid)) && !firestore.exists(booking());
+          && activeProfile(firestore.get(profile(ownerUid)).data.profileId)
+          && !firestore.exists(booking());
       }
       function assignedInstructor() {
         let owner = firestore.get(profile(request.auth.uid)).data.profileId;
         let saved = firestore.get(booking()).data;
-        return owner == saved.instructorId
+        return activeProfile(owner) && owner == saved.instructorId
           && saved.attachmentPath == 'bookingAttachments/' + ownerUid + '/' + bookingId;
       }
       allow create, update: if stagedByOwner()

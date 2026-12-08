@@ -11,6 +11,13 @@ import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
 import '../../state/app_state.dart';
+import 'member_department_field.dart';
+
+typedef MemberAdminRequest =
+    Future<Map<String, dynamic>> Function(
+      String endpoint,
+      Map<String, String> payload,
+    );
 
 FirebaseApp _activeFirebaseApp() {
   for (final app in Firebase.apps) {
@@ -138,11 +145,19 @@ class AdminHome extends StatelessWidget {
   }
 }
 
-class _MembersTab extends StatelessWidget {
+class _MembersTab extends StatefulWidget {
   const _MembersTab({required this.auth, required this.firestore});
 
   final FirebaseAuth auth;
   final FirebaseFirestore firestore;
+
+  @override
+  State<_MembersTab> createState() => _MembersTabState();
+}
+
+class _MembersTabState extends State<_MembersTab> {
+  late final _members = widget.firestore.collection('users').snapshots();
+  bool _showInactive = false;
 
   Future<void> _openProvisionDialog(
     BuildContext context, {
@@ -173,71 +188,126 @@ class _MembersTab extends StatelessWidget {
 
     await showDialog<void>(
       context: context,
-      builder: (context) =>
-          _ProvisionMemberDialog(auth: auth, createAdmin: createAdmin),
+      builder: (context) => ProvisionMemberDialog(
+        createAdmin: createAdmin,
+        request: (endpoint, payload) =>
+            _postAdminRequest(widget.auth, endpoint, payload),
+      ),
+    );
+  }
+
+  Future<void> _changeStatus(
+    String profileId,
+    String label,
+    bool restore,
+  ) async {
+    final completed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => _MemberStatusDialog(
+        auth: widget.auth,
+        profileId: profileId,
+        label: label,
+        restore: restore,
+      ),
+    );
+    if (completed != true || !mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          restore ? '$label was restored.' : '$label was deactivated.',
+        ),
+      ),
     );
   }
 
   @override
-  Widget build(BuildContext context) =>
-      StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: firestore.collection('users').snapshots(),
-        builder: (context, snapshot) {
-          if (snapshot.hasError) {
-            return _LoadError(
-              message: 'Could not load members: ${snapshot.error}',
-            );
-          }
-          if (!snapshot.hasData) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          final members = snapshot.data!.docs.toList()
+  Widget build(
+    BuildContext context,
+  ) => StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+    stream: _members,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        return _LoadError(message: 'Could not load members: ${snapshot.error}');
+      }
+      if (!snapshot.hasData) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      final members =
+          snapshot.data!.docs
+              .where(
+                (member) => (member.data()['active'] == false) == _showInactive,
+              )
+              .toList()
             ..sort((a, b) {
               final aName = a.data()['name'] as String? ?? '';
               final bName = b.data()['name'] as String? ?? '';
               return aName.toLowerCase().compareTo(bName.toLowerCase());
             });
 
-          return ListView(
-            padding: const EdgeInsets.all(16),
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
             children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                children: [
-                  FilledButton.icon(
-                    onPressed: () =>
-                        _openProvisionDialog(context, createAdmin: false),
-                    icon: const Icon(Icons.person_add_alt_1),
-                    label: const Text('Add member'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () =>
-                        _openProvisionDialog(context, createAdmin: true),
-                    icon: const Icon(Icons.admin_panel_settings_outlined),
-                    label: const Text('Add admin (restricted)'),
-                  ),
-                ],
+              FilledButton.icon(
+                onPressed: () =>
+                    _openProvisionDialog(context, createAdmin: false),
+                icon: const Icon(Icons.person_add_alt_1),
+                label: const Text('Add member'),
               ),
-              const SizedBox(height: 16),
-              if (members.isEmpty)
-                const Card(
-                  child: Padding(
-                    padding: EdgeInsets.all(16),
-                    child: Text('No member profiles found.'),
-                  ),
-                )
-              else
-                for (final member in members)
-                  _MemberCard(
-                    auth: auth,
-                    profileId: member.id,
-                    data: member.data(),
-                  ),
+              OutlinedButton.icon(
+                onPressed: () =>
+                    _openProvisionDialog(context, createAdmin: true),
+                icon: const Icon(Icons.admin_panel_settings_outlined),
+                label: const Text('Add admin (restricted)'),
+              ),
             ],
-          );
-        },
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('Active'),
+                selected: !_showInactive,
+                onSelected: (_) => setState(() => _showInactive = false),
+              ),
+              ChoiceChip(
+                label: const Text('Inactive'),
+                selected: _showInactive,
+                onSelected: (_) => setState(() => _showInactive = true),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (members.isEmpty)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Text(
+                  _showInactive ? 'No inactive members.' : 'No active members.',
+                ),
+              ),
+            )
+          else
+            for (final member in members)
+              _MemberCard(
+                auth: widget.auth,
+                profileId: member.id,
+                data: member.data(),
+                onChangeStatus: member.id == context.read<AppState>().user?.id
+                    ? null
+                    : (label, restore) =>
+                          _changeStatus(member.id, label, restore),
+              ),
+        ],
       );
+    },
+  );
 }
 
 class _MemberCard extends StatelessWidget {
@@ -245,89 +315,222 @@ class _MemberCard extends StatelessWidget {
     required this.auth,
     required this.profileId,
     required this.data,
+    required this.onChangeStatus,
   });
 
   final FirebaseAuth auth;
   final String profileId;
   final Map<String, dynamic> data;
+  final void Function(String label, bool restore)? onChangeStatus;
 
   @override
   Widget build(BuildContext context) {
     final rawRole = data['role'] as String?;
     final role = rawRole == null || rawRole.isEmpty ? 'unknown' : rawRole;
     final active = data['active'] != false;
+    final pending = data['accountStatusChange'];
+    final restore =
+        pending == 'restore' || (!active && pending != 'deactivate');
+    final statusAction = restore ? 'Restore' : 'Deactivate';
+    final statusLabel = switch (pending) {
+      'deactivate' => 'Deactivation pending',
+      'restore' => 'Restoration pending',
+      _ => active ? 'Active' : 'Inactive',
+    };
     final name = data['name'] as String? ?? '';
     final label = name.isEmpty ? 'Unnamed member' : name;
     final department = data['department'] as String? ?? '';
     return Card(
-      child: ListTile(
-        leading: CircleAvatar(
-          child: Icon(
-            role == 'admin' ? Icons.admin_panel_settings : Icons.person_outline,
-          ),
-        ),
-        title: Text(label),
-        subtitle: Text(
-          '${role[0].toUpperCase()}${role.substring(1)}'
-          '${department.isNotEmpty ? ' · $department' : ''}'
-          '\nProfile: $profileId',
-        ),
-        isThreeLine: true,
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Chip(label: Text(active ? 'Active' : 'Inactive')),
-            TextButton(
-              onPressed: () => showDialog<void>(
-                context: context,
-                barrierDismissible: false,
-                builder: (context) => _EditMemberDialog(
-                  auth: auth,
-                  profileId: profileId,
-                  name: name,
-                  label: label,
-                  department: department,
-                ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ListTile(
+            leading: CircleAvatar(
+              child: Icon(
+                role == 'admin'
+                    ? Icons.admin_panel_settings
+                    : Icons.person_outline,
               ),
-              child: Text('Edit', semanticsLabel: 'Edit $label'),
             ),
-          ],
-        ),
+            title: Text(label),
+            subtitle: Text(
+              '${role[0].toUpperCase()}${role.substring(1)}'
+              '${department.isNotEmpty ? ' · $department' : ''}'
+              '\nProfile: $profileId',
+            ),
+            isThreeLine: true,
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Wrap(
+              spacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Chip(label: Text(statusLabel)),
+                TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (context) => EditMemberDialog(
+                      request: (endpoint, payload) =>
+                          _postAdminRequest(auth, endpoint, payload),
+                      profileId: profileId,
+                      name: name,
+                      label: label,
+                      role: role,
+                      department: department,
+                    ),
+                  ),
+                  child: Text('Edit', semanticsLabel: 'Edit $label'),
+                ),
+                if (onChangeStatus case final changeStatus?)
+                  TextButton(
+                    onPressed: () => changeStatus(label, restore),
+                    child: Text(
+                      pending == null ? statusAction : 'Retry $statusAction',
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-class _EditMemberDialog extends StatefulWidget {
-  const _EditMemberDialog({
+class _MemberStatusDialog extends StatefulWidget {
+  const _MemberStatusDialog({
     required this.auth,
     required this.profileId,
-    required this.name,
     required this.label,
-    required this.department,
+    required this.restore,
   });
 
   final FirebaseAuth auth;
   final String profileId;
+  final String label;
+  final bool restore;
+
+  @override
+  State<_MemberStatusDialog> createState() => _MemberStatusDialogState();
+}
+
+class _MemberStatusDialogState extends State<_MemberStatusDialog> {
+  bool _busy = false;
+  String? _error;
+
+  Future<void> _submit() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final action = widget.restore ? 'restore' : 'deactivate';
+      final result = await _postAdminRequest(
+        widget.auth,
+        '/api/members/$action',
+        {'profileId': widget.profileId},
+      );
+      if (result['profileId'] != widget.profileId ||
+          result['active'] != widget.restore) {
+        throw StateError('The admin service returned an invalid response.');
+      }
+      if (mounted) Navigator.pop(context, true);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = _adminRequestError(error);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final action = widget.restore ? 'Restore' : 'Deactivate';
+    return PopScope(
+      canPop: !_busy,
+      child: AlertDialog(
+        scrollable: true,
+        title: Text('$action ${widget.label}?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.restore
+                  ? '${widget.label} will regain access with the same sign-in account.'
+                  : '${widget.label} will lose access to HIRAYA. Their consultation history will be kept.',
+            ),
+            if (_error case final message?) ...[
+              const SizedBox(height: 12),
+              Text(
+                message,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _busy ? null : () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: _busy ? null : _submit,
+            child: Text(
+              _busy
+                  ? 'Please wait…'
+                  : _error == null
+                  ? action
+                  : 'Retry',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class EditMemberDialog extends StatefulWidget {
+  const EditMemberDialog({
+    super.key,
+    required this.request,
+    required this.profileId,
+    required this.name,
+    required this.label,
+    required this.role,
+    required this.department,
+  });
+
+  final MemberAdminRequest request;
+  final String profileId;
   final String name;
   final String label;
+  final String role;
   final String department;
 
   @override
-  State<_EditMemberDialog> createState() => _EditMemberDialogState();
+  State<EditMemberDialog> createState() => _EditMemberDialogState();
 }
 
-class _EditMemberDialogState extends State<_EditMemberDialog> {
+class _EditMemberDialogState extends State<EditMemberDialog> {
   final _formKey = GlobalKey<FormState>();
   late final _name = TextEditingController(text: widget.name);
-  late final _department = TextEditingController(text: widget.department);
+  late final _originalSelection = recognizedMemberDepartment(
+    widget.role,
+    widget.department,
+  );
+  late String? _department = _originalSelection;
   bool _busy = false;
   String? _error;
 
   @override
   void dispose() {
     _name.dispose();
-    _department.dispose();
     super.dispose();
   }
 
@@ -335,10 +538,9 @@ class _EditMemberDialogState extends State<_EditMemberDialog> {
     if (_busy || !_formKey.currentState!.validate()) return;
 
     final name = _name.text.trim();
-    final department = _department.text.trim();
     final changes = <String, String>{
       if (name != widget.name.trim()) 'name': name,
-      if (department != widget.department.trim()) 'department': department,
+      if (_department != _originalSelection) 'department': _department!,
     };
     if (changes.isEmpty) {
       Navigator.pop(context);
@@ -350,11 +552,10 @@ class _EditMemberDialogState extends State<_EditMemberDialog> {
       _error = null;
     });
     try {
-      final result = await _postAdminRequest(
-        widget.auth,
-        '/api/members/update',
-        {'profileId': widget.profileId, ...changes},
-      );
+      final result = await widget.request('/api/members/update', {
+        'profileId': widget.profileId,
+        ...changes,
+      });
       if (result['profileId'] != widget.profileId) {
         throw StateError('The admin service returned an invalid response.');
       }
@@ -384,6 +585,9 @@ class _EditMemberDialogState extends State<_EditMemberDialog> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text('Profile: ${widget.profileId}'),
+              Text(
+                'Role: ${widget.role[0].toUpperCase()}${widget.role.substring(1)}',
+              ),
               const SizedBox(height: 12),
               TextFormField(
                 controller: _name,
@@ -393,16 +597,13 @@ class _EditMemberDialogState extends State<_EditMemberDialog> {
                 validator: _validateMemberName,
               ),
               const SizedBox(height: 12),
-              TextFormField(
-                controller: _department,
-                enabled: !_busy,
-                textCapitalization: TextCapitalization.words,
-                decoration: const InputDecoration(
-                  labelText: 'Department (optional)',
-                ),
-                validator: (value) => (value?.trim().length ?? 0) > 120
-                    ? 'Department must be 120 characters or fewer.'
-                    : null,
+              MemberDepartmentField(
+                role: widget.role,
+                selection: _department,
+                originalValue: widget.department,
+                onChanged: _busy
+                    ? null
+                    : (value) => setState(() => _department = value),
               ),
               if (_error case final message?) ...[
                 const SizedBox(height: 12),
@@ -429,21 +630,28 @@ class _EditMemberDialogState extends State<_EditMemberDialog> {
   );
 }
 
-class _ProvisionMemberDialog extends StatefulWidget {
-  const _ProvisionMemberDialog({required this.auth, required this.createAdmin});
+class ProvisionMemberDialog extends StatefulWidget {
+  const ProvisionMemberDialog({
+    super.key,
+    required this.request,
+    required this.createAdmin,
+  });
 
-  final FirebaseAuth auth;
+  final MemberAdminRequest request;
   final bool createAdmin;
 
   @override
-  State<_ProvisionMemberDialog> createState() => _ProvisionMemberDialogState();
+  State<ProvisionMemberDialog> createState() => _ProvisionMemberDialogState();
 }
 
-class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
+class _ProvisionMemberDialogState extends State<ProvisionMemberDialog> {
   final _formKey = GlobalKey<FormState>();
   final _name = TextEditingController();
   final _email = TextEditingController();
-  String _role = 'student';
+  late String _role = widget.createAdmin ? 'admin' : 'student';
+  late String? _department = widget.createAdmin
+      ? administrationDepartment
+      : null;
   String? _error;
   String? _createdEmail;
   String? _profileId;
@@ -470,10 +678,10 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
       final payload = <String, String>{
         'name': _name.text.trim(),
         'email': _email.text.trim(),
-        'department': '',
+        'department': _department!,
         if (!widget.createAdmin) 'role': _role,
       };
-      final result = await _postAdminRequest(widget.auth, endpoint, payload);
+      final result = await widget.request(endpoint, payload);
       if (result['email'] is! String ||
           result['profileId'] is! String ||
           result['emailSent'] is! bool ||
@@ -549,8 +757,14 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
                           onChanged: _busy
                               ? null
                               : (value) {
-                                  if (value != null) {
-                                    setState(() => _role = value);
+                                  if (value != null && value != _role) {
+                                    setState(() {
+                                      _role = value;
+                                      _department = recognizedMemberDepartment(
+                                        value,
+                                        _department,
+                                      );
+                                    });
                                   }
                                 },
                         ),
@@ -562,6 +776,14 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
                             child: Text('Role: Administrator'),
                           ),
                         ),
+                      const SizedBox(height: 12),
+                      MemberDepartmentField(
+                        role: _role,
+                        selection: _department,
+                        onChanged: _busy
+                            ? null
+                            : (value) => setState(() => _department = value),
+                      ),
                       if (_error case final message?) ...[
                         const SizedBox(height: 12),
                         Align(

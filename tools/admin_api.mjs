@@ -44,6 +44,24 @@ const firestore = getFirestore();
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? '127.0.0.1';
 const allowedOrigin = process.env.CORS_ORIGIN;
+const mailgunApiKey = process.env.MAILGUN_API_KEY;
+const mailgunDomain = process.env.MAILGUN_DOMAIN;
+const mailgunFrom = process.env.MAILGUN_FROM;
+const mailgunBaseUrl = new URL(process.env.MAILGUN_BASE_URL ?? 'https://api.mailgun.net');
+const mailgunBasePath = mailgunBaseUrl.pathname.replace(/\/+$/, '');
+const mailgunConfig = [mailgunApiKey, mailgunDomain, mailgunFrom];
+const mailgunConfigured = mailgunConfig.every(Boolean);
+const mailgunPartiallyConfigured = mailgunConfig.some(Boolean) && !mailgunConfigured;
+
+if (mailgunPartiallyConfigured) {
+  throw new Error('Set MAILGUN_API_KEY, MAILGUN_DOMAIN, and MAILGUN_FROM together.');
+}
+if (
+  mailgunBaseUrl.protocol !== 'https:' &&
+  !['127.0.0.1', 'localhost', '[::1]'].includes(mailgunBaseUrl.hostname)
+) {
+  throw new Error('MAILGUN_BASE_URL must use HTTPS except for a local test server.');
+}
 
 function respond(response, status, body) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -125,6 +143,34 @@ function validateInput(input, role) {
   return { name, email, department, role };
 }
 
+async function sendSetupEmail(member, passwordResetLink) {
+  const form = new FormData();
+  form.set('from', mailgunFrom);
+  form.set('to', member.email);
+  form.set('subject', 'Set up your Hiraya account');
+  form.set(
+    'text',
+    `Hi ${member.name},\n\nUse this link to set your password and complete your Hiraya account setup:\n${passwordResetLink}`,
+  );
+
+  const response = await fetch(
+    `${mailgunBaseUrl.origin}${mailgunBasePath}/v3/${encodeURIComponent(mailgunDomain)}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`api:${mailgunApiKey}`).toString('base64')}`,
+      },
+      body: form,
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+
+  if (!response.ok) {
+    const details = (await response.text()).slice(0, 1000);
+    throw new Error(`Mailgun request failed with status ${response.status}: ${details}`);
+  }
+}
+
 async function provision(input, role) {
   const member = validateInput(input, role);
   try {
@@ -149,6 +195,7 @@ async function provision(input, role) {
     throw error;
   }
 
+  let provisioned;
   try {
     const profileId = `${member.role}-${randomBytes(8).toString('hex')}`;
     const batch = firestore.batch();
@@ -161,7 +208,7 @@ async function provision(input, role) {
     batch.create(firestore.doc(`authProfiles/${user.uid}`), { profileId });
     const passwordResetLink = await auth.generatePasswordResetLink(member.email);
     await batch.commit();
-    return { email: member.email, profileId, passwordResetLink };
+    provisioned = { email: member.email, profileId, passwordResetLink };
   } catch (error) {
     try {
       await auth.deleteUser(user.uid);
@@ -171,6 +218,18 @@ async function provision(input, role) {
     }
     throw error;
   }
+
+  let emailSent = false;
+  if (mailgunConfigured) {
+    try {
+      await sendSetupEmail(member, provisioned.passwordResetLink);
+      emailSent = true;
+    } catch (error) {
+      console.error('Could not send the account setup email through Mailgun.', error);
+    }
+  }
+
+  return { ...provisioned, emailSent };
 }
 
 const server = createServer(async (request, response) => {
@@ -184,7 +243,7 @@ const server = createServer(async (request, response) => {
 
     const url = new URL(request.url, 'http://localhost');
     if (request.method === 'GET' && url.pathname === '/health') {
-      respond(response, 200, { status: 'ok' });
+      respond(response, 200, { status: 'ok', mailgunConfigured });
       return;
     }
     if (request.method !== 'POST' || !['/api/members', '/api/admins'].includes(url.pathname)) {
@@ -214,4 +273,5 @@ const server = createServer(async (request, response) => {
 
 server.listen(port, host, () => {
   console.log(`Hiraya admin API listening on http://${host}:${port}`);
+  console.log(`Mailgun delivery ${mailgunConfigured ? 'is configured' : 'is not configured'}.`);
 });

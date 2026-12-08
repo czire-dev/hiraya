@@ -19,7 +19,9 @@ Branch: `feature/admin-members`. Submit this PR before `feature/consultation-rem
   3. creates the Auth user with a random password, then creates
      `users/{profileId}` and `authProfiles/{uid}` in one batch. If the batch
      fails, the Auth user is deleted again;
-  4. returns a password-reset link that the admin shares with the member.
+  4. generates a Firebase password-reset link and sends it to the member through
+     Mailgun. If Mailgun is unavailable or not configured, the admin receives
+     the link to share manually.
   Because the Auth user is created by the Admin SDK on the server, the admin's
   own client session is never replaced. The admin stays signed in.
 - **Add admin (restricted).** A separate button with a confirmation step posts
@@ -43,6 +45,7 @@ The script covers:
 - member creation links Auth and profile; the new profile is active with the chosen role;
 - duplicate email (also with different letter case) returns `409`;
 - **the member sets a password from the reset link, signs in, and resolves to the provisioned role**;
+- **member and admin provisioning send the Firebase setup link through Mailgun**;
 - **the admin's session stays valid after provisioning, and a directory reload lists the new member**;
 - non-admins get `403`; the admin endpoint is separate and the member endpoint refuses `admin`.
 
@@ -51,7 +54,7 @@ The script covers:
 | ID | Action | Expected | Actual |
 |---|---|---|---|
 | M01 | Sign in as admin | Administration screen with Members and Consultations tabs | Not run |
-| M02 | Add member: name, email, Student | "Account created" with reset link; admin still on Administration | Not run |
+| M02 | Add member: name, email, Student | Setup email sent to the member; admin stays on Administration. If delivery fails, the admin sees a manual reset-link fallback. | Not run |
 | M03 | Reload the app (restart / browser refresh) | Admin still signed in; new member listed | Not run |
 | M04 | Open the reset link, set a password, sign in as the member | Student home opens (correct role) | Not run |
 | M05 | Add the same email again (try different capitalization) | "An Auth account already exists for this email." | Not run |

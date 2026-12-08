@@ -230,6 +230,7 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
   String? _createdEmail;
   String? _profileId;
   String? _passwordResetLink;
+  bool _emailSent = false;
   bool _busy = false;
 
   @override
@@ -282,6 +283,7 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
       if (result is! Map<String, dynamic> ||
           result['email'] is! String ||
           result['profileId'] is! String ||
+          result['emailSent'] is! bool ||
           result['passwordResetLink'] is! String) {
         throw StateError('The admin service returned an invalid response.');
       }
@@ -290,6 +292,7 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
           _createdEmail = result['email'] as String;
           _profileId = result['profileId'] as String;
           _passwordResetLink = result['passwordResetLink'] as String;
+          _emailSent = result['emailSent'] as bool;
         });
       }
     } on http.ClientException {
@@ -316,10 +319,10 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
   Widget build(BuildContext context) {
     final title = widget.createAdmin ? 'Create admin account' : 'Add member';
     return AlertDialog(
-      title: Text(_passwordResetLink == null ? title : 'Account created'),
+      title: Text(_createdEmail == null ? title : 'Account created'),
       content: SizedBox(
         width: 440,
-        child: _passwordResetLink == null
+        child: _createdEmail == null
             ? Form(
                 key: _formKey,
                 child: SingleChildScrollView(
@@ -400,35 +403,41 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
-                    'Share this password-reset link with the member so they can set their password. It will not be emailed automatically.',
+                  Text(
+                    _emailSent
+                        ? 'A setup email was sent to $_createdEmail. They can use its link to set their password and complete account setup.'
+                        : 'The account was created, but the setup email could not be sent. Share this link with the member so they can set their password.',
                   ),
                   const SizedBox(height: 12),
                   Text('Email: $_createdEmail'),
                   Text('Profile ID: $_profileId'),
-                  const SizedBox(height: 12),
-                  SelectableText(_passwordResetLink!),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      onPressed: () async {
-                        await Clipboard.setData(
-                          ClipboardData(text: _passwordResetLink!),
-                        );
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Reset link copied.')),
+                  if (!_emailSent) ...[
+                    const SizedBox(height: 12),
+                    SelectableText(_passwordResetLink!),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: _passwordResetLink!),
                           );
-                        }
-                      },
-                      icon: const Icon(Icons.copy),
-                      label: const Text('Copy link'),
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Reset link copied.'),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.copy),
+                        label: const Text('Copy link'),
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
       ),
-      actions: _passwordResetLink == null
+      actions: _createdEmail == null
           ? [
               TextButton(
                 onPressed: _busy ? null : () => Navigator.pop(context),

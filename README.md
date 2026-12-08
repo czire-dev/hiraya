@@ -135,8 +135,19 @@ API in a separate terminal after placing the ignored service-account file at
 ```powershell
 npm --prefix tools ci
 $env:ALLOW_PRODUCTION_PROVISIONING = "true"
+$env:MAILGUN_API_KEY = "<rotated Mailgun API key>"
+$env:MAILGUN_DOMAIN = "your-verified-mailgun-domain"
+$env:MAILGUN_FROM = "Hiraya <postmaster@your-verified-mailgun-domain>"
+# For EU Mailgun accounts only, uncomment and use the EU API host:
+# $env:MAILGUN_BASE_URL = "https://api.eu.mailgun.net"
 node .\tools\admin_api.mjs
 ```
+
+Provisioned accounts receive a Mailgun email containing their Firebase
+password-setup link. If Mailgun is not configured or delivery fails, the admin
+gets a manual link fallback. Mailgun credentials belong only in the trusted API
+server environment, never in the Flutter app or repository. Mailgun sandbox
+domains can send only to recipient addresses authorized in Mailgun.
 
 The app's default API address is loopback on desktop and `10.0.2.2:8787` on the
 Android emulator. Flutter web requires setting `CORS_ORIGIN` on the API to the

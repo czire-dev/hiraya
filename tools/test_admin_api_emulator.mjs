@@ -6,8 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const PROJECT_ID = 'demo-hiraya';
-const authEmulator = 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
-const firestoreEmulator = 'http://127.0.0.1:8080/v1';
+const authEmulator = process.env.AUTH_EMULATOR_URL
+  ?? 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
+const firestoreEmulator = process.env.FIRESTORE_EMULATOR_URL
+  ?? 'http://127.0.0.1:8080/v1';
 const documents = `projects/${PROJECT_ID}/databases/(default)/documents`;
 const testId = randomUUID();
 
@@ -131,20 +133,54 @@ async function choosePort() {
   return address.port;
 }
 
+async function startMailgunStub() {
+  const messages = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString('utf8');
+    messages.push({
+      method: request.method,
+      url: request.url,
+      authorization: request.headers.authorization,
+      body,
+    });
+    const failed = body.includes('mailgun-failure-');
+    response.writeHead(failed ? 500 : 200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(
+      failed
+        ? { message: 'Test delivery failure.' }
+        : { id: '<test@mailgun.test>', message: 'Queued. Thank you.' },
+    ));
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Could not start the Mailgun stub.');
+  return { server, messages, url: `http://127.0.0.1:${address.port}` };
+}
+
 const admin = await createAuthUser(`admin-${testId}@hiraya.test`, 'Admin-Test-Password-1!');
 const student = await createAuthUser(`student-${testId}@hiraya.test`, 'Student-Test-Password-1!');
 await seed(admin.localId, student.localId);
 
 const port = await choosePort();
 const apiUrl = `http://127.0.0.1:${port}`;
+const mailgun = await startMailgunStub();
 const api = spawn(process.execPath, [fileURLToPath(new URL('./admin_api.mjs', import.meta.url))], {
   env: {
     ...process.env,
-    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099',
-    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
+    FIREBASE_AUTH_EMULATOR_HOST: new URL(authEmulator).host,
+    FIRESTORE_EMULATOR_HOST: new URL(firestoreEmulator).host,
     FIREBASE_PROJECT_ID: PROJECT_ID,
     PORT: String(port),
     HOST: '127.0.0.1',
+    MAILGUN_API_KEY: 'test-mailgun-key',
+    MAILGUN_DOMAIN: 'sandbox.example.test',
+    MAILGUN_FROM: 'Hiraya <postmaster@sandbox.example.test>',
+    MAILGUN_BASE_URL: mailgun.url,
   },
   stdio: 'inherit',
 });
@@ -195,7 +231,30 @@ try {
     },
   });
   assert.equal(created.status, 201, `Admin member creation failed: ${JSON.stringify(created.data)}`);
+  assert.equal(created.data.emailSent, true, 'The setup email should be sent through Mailgun.');
   assert.match(created.data.passwordResetLink, /^https?:\/\//);
+  assert.equal(mailgun.messages.length, 1, 'Mailgun should receive one setup email.');
+  assert.equal(mailgun.messages[0].method, 'POST');
+  assert.equal(mailgun.messages[0].url, '/v3/sandbox.example.test/messages');
+  assert.equal(
+    mailgun.messages[0].authorization,
+    `Basic ${Buffer.from('api:test-mailgun-key').toString('base64')}`,
+  );
+  assert.ok(mailgun.messages[0].body.includes(created.data.email));
+  assert.ok(mailgun.messages[0].body.includes(created.data.passwordResetLink));
+
+  const mailgunFailure = await request(`${apiUrl}/api/members`, {
+    method: 'POST',
+    token: admin.idToken,
+    body: {
+      name: 'Mailgun Failure Test Member',
+      email: `mailgun-failure-${testId}@hiraya.test`,
+      role: 'student',
+    },
+  });
+  assert.equal(mailgunFailure.status, 201, 'Member provisioning should finish if Mailgun is unavailable.');
+  assert.equal(mailgunFailure.data.emailSent, false);
+  assert.match(mailgunFailure.data.passwordResetLink, /^https?:\/\//);
 
   const profile = await request(
     `${firestoreEmulator}/${documents}/users/${created.data.profileId}`,
@@ -300,6 +359,7 @@ try {
   );
   assert.equal(adminProfile.status, 200);
   assert.equal(adminProfile.data.fields.role.stringValue, 'admin');
+  assert.equal(mailgun.messages.length, 3, 'Member and admin provisioning should each attempt delivery.');
 
   const memberRouteAdminAttempt = await request(`${apiUrl}/api/members`, {
     method: 'POST',
@@ -318,4 +378,7 @@ try {
     api.kill();
     await new Promise((resolve) => api.once('exit', resolve));
   }
+  await new Promise((resolve, reject) =>
+    mailgun.server.close((error) => error ? reject(error) : resolve()),
+  );
 }

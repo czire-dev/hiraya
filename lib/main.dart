@@ -14,6 +14,7 @@ import 'data/firebase_booking_repository.dart';
 import 'data/in_memory_booking_repository.dart';
 import 'features/auth/login_screen.dart';
 import 'features/auth/auth_screens.dart';
+import 'features/admin/admin_home.dart';
 import 'features/instructor/instructor_home.dart';
 import 'features/student/student_home.dart';
 import 'models/app_user.dart';

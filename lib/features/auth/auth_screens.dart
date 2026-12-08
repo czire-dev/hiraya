@@ -224,24 +224,6 @@ class ProfileRecoveryScreen extends StatelessWidget {
   }
 }
 
-class AdminHome extends StatelessWidget {
-  const AdminHome({super.key});
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Administration'),
-      actions: [
-        TextButton(
-          onPressed: context.read<AppState>().logout,
-          child: const Text('Sign out'),
-        ),
-      ],
-    ),
-    body: const Center(child: Text('Signed in as administrator')),
-  );
-}
-
 TextFormField _emailField(
   TextEditingController controller, {
   required bool enabled,

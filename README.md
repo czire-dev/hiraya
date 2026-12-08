@@ -80,6 +80,16 @@ Existing `bookings.studentId`, `bookings.instructorId`, `slots.instructorId`, an
 display directory and put private records in collections with separate rules.
 Create links and assign roles through the Console or a trusted server.
 
+`AdminHome` provides a member directory, member provisioning, and consultation
+monitoring. Member and separate admin creation requests go to
+`tools/admin_api.mjs`, which verifies the caller's Firebase ID token against an
+active `users.role == "admin"` profile before using the Admin SDK. The service
+account is used only by this Node process; never place it in the Flutter app.
+The API runs locally by default and is available only while that machine is
+running it. Admin monitoring reads booking summaries, not `sessionNotes`.
+Deploy the updated `firestore.rules` after review to allow booking reads for
+admins while continuing to restrict them for non-participants.
+
 For local verification, start the emulators and run the app in a second terminal.
 The emulator launches below use only the `demo-hiraya` project.
 
@@ -90,6 +100,48 @@ flutter run -d chrome --dart-define=USE_FIREBASE_EMULATOR=true
 node test/firebase_auth_emulator_test.mjs
 node test/firebase_auth_emulator_test.mjs --storage
 ```
+
+The admin API's emulator integration check provisions only disposable emulator
+accounts and verifies admin booking visibility, non-admin denial, duplicate
+rejection, member linking, and the separate admin-creation endpoint:
+
+```bash
+npm --prefix tools ci
+firebase emulators:exec --project demo-hiraya --only auth,firestore "node tools/test_admin_api_emulator.mjs"
+```
+
+For adding members while using the local emulators, keep the Auth and Firestore
+emulators running, then start the admin API in another terminal:
+
+```powershell
+$env:FIREBASE_AUTH_EMULATOR_HOST = "127.0.0.1:9099"
+$env:FIRESTORE_EMULATOR_HOST = "127.0.0.1:8080"
+$env:FIREBASE_PROJECT_ID = "demo-hiraya"
+node .\tools\admin_api.mjs
+```
+
+For Flutter web, also set `CORS_ORIGIN` to the exact origin printed by
+`flutter run` before starting the API. For example, use
+`$env:CORS_ORIGIN = "http://localhost:5000"` when running Chrome with
+`--web-port=5000`. The local account seed script creates emulator fixtures but
+does not start this API.
+
+For app-driven provisioning against the real Firebase project, start the local
+API in a separate terminal after placing the ignored service-account file at
+`tools/serviceAccountKey.json`:
+
+```powershell
+npm --prefix tools ci
+$env:ALLOW_PRODUCTION_PROVISIONING = "true"
+node .\tools\admin_api.mjs
+```
+
+The app's default API address is loopback on desktop and `10.0.2.2:8787` on the
+Android emulator. Flutter web requires setting `CORS_ORIGIN` on the API to the
+exact web-app origin. The production provisioning opt-in is required because
+this local API writes to the real project; use a test account when verifying
+the feature. Cleartext traffic is allowed only in Android debug builds for
+local development; a remotely hosted API must use HTTPS.
 
 The Node check creates disposable fixtures and uses separate emulator Auth
 sessions. To enter accounts manually through the local Emulator UI, enable
@@ -154,6 +206,7 @@ lib/
   state/
     app_state.dart           App-wide state (logged-in user + actions)
   features/
+    admin/                   Member management and consultation monitoring
     auth/                    Login
     student/                 Find slots, book, my bookings, queue
     instructor/              Office hours, review requests

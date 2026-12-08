@@ -1,0 +1,595 @@
+import 'dart:convert';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:provider/provider.dart';
+
+import '../../state/app_state.dart';
+
+FirebaseApp _activeFirebaseApp() {
+  for (final app in Firebase.apps) {
+    if (app.name == 'hiraya-emulator') return app;
+  }
+  return Firebase.app();
+}
+
+String _adminApiBaseUrl() {
+  const configured = String.fromEnvironment('MEMBER_ADMIN_API_URL');
+  if (configured.isNotEmpty) return configured;
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    return 'http://10.0.2.2:8787';
+  }
+  return 'http://127.0.0.1:8787';
+}
+
+class AdminHome extends StatelessWidget {
+  const AdminHome({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    if (Firebase.apps.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(
+          title: const Text('Administration'),
+          actions: [
+            TextButton(
+              onPressed: context.read<AppState>().logout,
+              child: const Text('Sign out'),
+            ),
+          ],
+        ),
+        body: const Center(
+          child: Text('Connect Firebase to use the administration tools.'),
+        ),
+      );
+    }
+    final app = _activeFirebaseApp();
+    final auth = FirebaseAuth.instanceFor(app: app);
+    final firestore = FirebaseFirestore.instanceFor(app: app);
+
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Administration'),
+          actions: [
+            TextButton(
+              onPressed: context.read<AppState>().logout,
+              child: const Text('Sign out'),
+            ),
+          ],
+          bottom: const TabBar(
+            tabs: [
+              Tab(text: 'Members', icon: Icon(Icons.people_outline)),
+              Tab(text: 'Consultations', icon: Icon(Icons.event_note_outlined)),
+            ],
+          ),
+        ),
+        body: TabBarView(
+          children: [
+            _MembersTab(auth: auth, firestore: firestore),
+            _ConsultationsTab(firestore: firestore),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MembersTab extends StatelessWidget {
+  const _MembersTab({required this.auth, required this.firestore});
+
+  final FirebaseAuth auth;
+  final FirebaseFirestore firestore;
+
+  Future<void> _openProvisionDialog(
+    BuildContext context, {
+    required bool createAdmin,
+  }) async {
+    if (createAdmin) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Create administrator account?'),
+          content: const Text(
+            'This account will have administrator access. Use this separate action only when another admin is required.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Continue'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !context.mounted) return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (context) =>
+          _ProvisionMemberDialog(auth: auth, createAdmin: createAdmin),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+        stream: firestore.collection('users').snapshots(),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return _LoadError(
+              message: 'Could not load members: ${snapshot.error}',
+            );
+          }
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final members = snapshot.data!.docs.toList()
+            ..sort((a, b) {
+              final aName = a.data()['name'] as String? ?? '';
+              final bName = b.data()['name'] as String? ?? '';
+              return aName.toLowerCase().compareTo(bName.toLowerCase());
+            });
+
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () =>
+                        _openProvisionDialog(context, createAdmin: false),
+                    icon: const Icon(Icons.person_add_alt_1),
+                    label: const Text('Add member'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () =>
+                        _openProvisionDialog(context, createAdmin: true),
+                    icon: const Icon(Icons.admin_panel_settings_outlined),
+                    label: const Text('Add admin (restricted)'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (members.isEmpty)
+                const Card(
+                  child: Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text('No member profiles found.'),
+                  ),
+                )
+              else
+                for (final member in members)
+                  _MemberCard(profileId: member.id, data: member.data()),
+            ],
+          );
+        },
+      );
+}
+
+class _MemberCard extends StatelessWidget {
+  const _MemberCard({required this.profileId, required this.data});
+
+  final String profileId;
+  final Map<String, dynamic> data;
+
+  @override
+  Widget build(BuildContext context) {
+    final rawRole = data['role'] as String?;
+    final role = rawRole == null || rawRole.isEmpty ? 'unknown' : rawRole;
+    final active = data['active'] != false;
+    return Card(
+      child: ListTile(
+        leading: CircleAvatar(
+          child: Icon(
+            role == 'admin' ? Icons.admin_panel_settings : Icons.person_outline,
+          ),
+        ),
+        title: Text(data['name'] as String? ?? 'Unnamed member'),
+        subtitle: Text(
+          '${role[0].toUpperCase()}${role.substring(1)}'
+          '${(data['department'] as String?)?.isNotEmpty == true ? ' · ${data['department']}' : ''}'
+          '\nProfile: $profileId',
+        ),
+        isThreeLine: true,
+        trailing: Chip(label: Text(active ? 'Active' : 'Inactive')),
+      ),
+    );
+  }
+}
+
+class _ProvisionMemberDialog extends StatefulWidget {
+  const _ProvisionMemberDialog({required this.auth, required this.createAdmin});
+
+  final FirebaseAuth auth;
+  final bool createAdmin;
+
+  @override
+  State<_ProvisionMemberDialog> createState() => _ProvisionMemberDialogState();
+}
+
+class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _name = TextEditingController();
+  final _email = TextEditingController();
+  String _role = 'student';
+  String? _error;
+  String? _createdEmail;
+  String? _profileId;
+  String? _passwordResetLink;
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _email.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_busy || !_formKey.currentState!.validate()) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+
+    try {
+      final user = widget.auth.currentUser;
+      if (user == null) {
+        throw StateError('Your admin session has ended. Sign in again.');
+      }
+      final token = await user.getIdToken();
+      if (token == null) {
+        throw StateError('Could not verify your admin session. Sign in again.');
+      }
+
+      final endpoint = widget.createAdmin ? '/api/admins' : '/api/members';
+      final payload = <String, String>{
+        'name': _name.text.trim(),
+        'email': _email.text.trim(),
+        'department': '',
+        if (!widget.createAdmin) 'role': _role,
+      };
+      final response = await http.post(
+        Uri.parse('${_adminApiBaseUrl()}$endpoint'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode(payload),
+      );
+      final result = jsonDecode(response.body);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw StateError(
+          result is Map<String, dynamic> && result['error'] is String
+              ? result['error'] as String
+              : 'The admin service rejected the request.',
+        );
+      }
+      if (result is! Map<String, dynamic> ||
+          result['email'] is! String ||
+          result['profileId'] is! String ||
+          result['passwordResetLink'] is! String) {
+        throw StateError('The admin service returned an invalid response.');
+      }
+      if (mounted) {
+        setState(() {
+          _createdEmail = result['email'] as String;
+          _profileId = result['profileId'] as String;
+          _passwordResetLink = result['passwordResetLink'] as String;
+        });
+      }
+    } on http.ClientException {
+      if (mounted) {
+        setState(
+          () => _error =
+              'Could not reach the member service at ${_adminApiBaseUrl()}. '
+              'Start tools/admin_api.mjs and, if using Flutter web, set '
+              'CORS_ORIGIN to the app origin.',
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(
+          () => _error = error.toString().replaceFirst('Bad state: ', ''),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = widget.createAdmin ? 'Create admin account' : 'Add member';
+    return AlertDialog(
+      title: Text(_passwordResetLink == null ? title : 'Account created'),
+      content: SizedBox(
+        width: 440,
+        child: _passwordResetLink == null
+            ? Form(
+                key: _formKey,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TextFormField(
+                        controller: _name,
+                        enabled: !_busy,
+                        textCapitalization: TextCapitalization.words,
+                        decoration: const InputDecoration(labelText: 'Name'),
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty
+                            ? 'Enter a name.'
+                            : null,
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        controller: _email,
+                        enabled: !_busy,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(labelText: 'Email'),
+                        validator: (value) =>
+                            RegExp(
+                              r'^[^\s@]+@[^\s@]+\.[^\s@]+$',
+                            ).hasMatch(value?.trim() ?? '')
+                            ? null
+                            : 'Enter a valid email address.',
+                      ),
+                      if (!widget.createAdmin) ...[
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          initialValue: _role,
+                          decoration: const InputDecoration(labelText: 'Role'),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'student',
+                              child: Text('Student'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'instructor',
+                              child: Text('Instructor'),
+                            ),
+                          ],
+                          onChanged: _busy
+                              ? null
+                              : (value) {
+                                  if (value != null) {
+                                    setState(() => _role = value);
+                                  }
+                                },
+                        ),
+                      ] else
+                        const Padding(
+                          padding: EdgeInsets.only(top: 12),
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text('Role: Administrator'),
+                          ),
+                        ),
+                      if (_error case final message?) ...[
+                        const SizedBox(height: 12),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            message,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Share this password-reset link with the member so they can set their password. It will not be emailed automatically.',
+                  ),
+                  const SizedBox(height: 12),
+                  Text('Email: $_createdEmail'),
+                  Text('Profile ID: $_profileId'),
+                  const SizedBox(height: 12),
+                  SelectableText(_passwordResetLink!),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: _passwordResetLink!),
+                        );
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Reset link copied.')),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.copy),
+                      label: const Text('Copy link'),
+                    ),
+                  ),
+                ],
+              ),
+      ),
+      actions: _passwordResetLink == null
+          ? [
+              TextButton(
+                onPressed: _busy ? null : () => Navigator.pop(context),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: _busy ? null : _submit,
+                child: Text(_busy ? 'Creating…' : 'Create'),
+              ),
+            ]
+          : [
+              FilledButton(
+                onPressed: () => Navigator.pop<void>(context),
+                child: const Text('Done'),
+              ),
+            ],
+    );
+  }
+}
+
+class _ConsultationsTab extends StatelessWidget {
+  const _ConsultationsTab({required this.firestore});
+
+  final FirebaseFirestore firestore;
+
+  @override
+  Widget build(
+    BuildContext context,
+  ) => StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+    stream: firestore
+        .collection('bookings')
+        .orderBy('createdAt', descending: true)
+        .snapshots(),
+    builder: (context, bookingSnapshot) {
+      if (bookingSnapshot.hasError) {
+        return _LoadError(
+          message:
+              'Could not load consultations. Check the admin booking-read rule: ${bookingSnapshot.error}',
+        );
+      }
+      if (!bookingSnapshot.hasData) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+        stream: firestore.collection('users').snapshots(),
+        builder: (context, userSnapshot) {
+          if (userSnapshot.hasError) {
+            return _LoadError(
+              message: 'Could not load member names: ${userSnapshot.error}',
+            );
+          }
+          if (!userSnapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+            stream: firestore.collection('slots').snapshots(),
+            builder: (context, slotSnapshot) {
+              if (slotSnapshot.hasError) {
+                return _LoadError(
+                  message:
+                      'Could not load consultation schedules: ${slotSnapshot.error}',
+                );
+              }
+              if (!slotSnapshot.hasData) {
+                return const Center(child: CircularProgressIndicator());
+              }
+
+              final users = {
+                for (final doc in userSnapshot.data!.docs) doc.id: doc.data(),
+              };
+              final slots = {
+                for (final doc in slotSnapshot.data!.docs) doc.id: doc.data(),
+              };
+              final bookings = bookingSnapshot.data!.docs;
+              if (bookings.isEmpty) {
+                return const Center(child: Text('No consultations found.'));
+              }
+
+              return ListView.builder(
+                padding: const EdgeInsets.all(16),
+                itemCount: bookings.length,
+                itemBuilder: (context, index) {
+                  final booking = bookings[index].data();
+                  final studentId = booking['studentId'] as String? ?? '';
+                  final instructorId = booking['instructorId'] as String? ?? '';
+                  final slotId = booking['slotId'] as String? ?? '';
+                  final student =
+                      users[studentId]?['name'] as String? ?? 'Unknown student';
+                  final instructor =
+                      users[instructorId]?['name'] as String? ??
+                      'Unknown instructor';
+                  final slot = slots[slotId];
+                  final start = (slot?['start'] as Timestamp?)?.toDate();
+                  final end = (slot?['end'] as Timestamp?)?.toDate();
+                  final schedule = start == null || end == null
+                      ? 'Schedule unavailable'
+                      : _formatSchedule(context, start, end);
+
+                  return Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Student: $student',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 4),
+                          Text('Instructor: $instructor'),
+                          const SizedBox(height: 4),
+                          Text('Schedule: $schedule'),
+                          const SizedBox(height: 8),
+                          Chip(label: Text(_statusLabel(booking['status']))),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          );
+        },
+      );
+    },
+  );
+}
+
+String _formatSchedule(BuildContext context, DateTime start, DateTime end) {
+  final localStart = start.toLocal();
+  final localEnd = end.toLocal();
+  final localizations = MaterialLocalizations.of(context);
+  final date = localizations.formatMediumDate(localStart);
+  final startTime = localizations.formatTimeOfDay(
+    TimeOfDay.fromDateTime(localStart),
+  );
+  final endTime = localizations.formatTimeOfDay(
+    TimeOfDay.fromDateTime(localEnd),
+  );
+  return '$date, $startTime–$endTime';
+}
+
+String _statusLabel(Object? value) {
+  if (value is! String || value.isEmpty) return 'Unknown status';
+  return switch (value) {
+    'cancelRequested' => 'Cancellation requested',
+    'changeRequested' => 'Change requested',
+    _ => '${value[0].toUpperCase()}${value.substring(1)}',
+  };
+}
+
+class _LoadError extends StatelessWidget {
+  const _LoadError({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Padding(
+      padding: const EdgeInsets.all(24),
+      child: SelectableText(message),
+    ),
+  );
+}

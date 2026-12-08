@@ -198,7 +198,7 @@ service cloud.firestore {
           && get(slot(before.slotId)).data.inQueue == true
           && released(before.slotId);
       }
-      allow read: if active() && participant(resource.data);
+      allow read: if active() && (role() == 'admin' || participant(resource.data));
       allow create: if active() && role() == 'student' && validNewBooking(request.resource.data);
       allow update: if active() && participant(resource.data)
         && (validInstructorReview(resource.data, request.resource.data, request.resource.data.diff(resource.data).affectedKeys())

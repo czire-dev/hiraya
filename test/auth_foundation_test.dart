@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiraya/data/booking_repository.dart';
 import 'package:hiraya/data/in_memory_booking_repository.dart';
+import 'package:hiraya/features/admin/admin_home.dart';
 import 'package:hiraya/features/auth/auth_screens.dart';
 import 'package:hiraya/features/auth/login_screen.dart';
 import 'package:hiraya/features/instructor/instructor_home.dart';

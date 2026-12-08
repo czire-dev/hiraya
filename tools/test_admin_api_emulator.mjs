@@ -219,6 +219,61 @@ try {
   });
   assert.equal(duplicate.status, 409, 'Duplicate Auth emails must be rejected.');
 
+  const caseDuplicate = await request(`${apiUrl}/api/members`, {
+    method: 'POST',
+    token: admin.idToken,
+    body: {
+      name: 'Duplicate Test Member',
+      email: `MEMBER-${testId}@Hiraya.Test`,
+      role: 'instructor',
+    },
+  });
+  assert.equal(caseDuplicate.status, 409, 'Duplicate emails must be rejected regardless of letter case.');
+
+  // The member sets a password from the reset link and signs in with the provisioned role.
+  const oobCode = new URL(created.data.passwordResetLink).searchParams.get('oobCode');
+  assert.ok(oobCode, 'Password-reset link must contain an action code.');
+  const memberPassword = 'Member-Chosen-Password-1!';
+  const reset = await request(`${authEmulator}/accounts:resetPassword?key=demo-api-key`, {
+    method: 'POST',
+    body: { oobCode, newPassword: memberPassword },
+  });
+  assert.equal(reset.status, 200, `Member could not set a password: ${JSON.stringify(reset.data)}`);
+  const memberSignIn = await request(`${authEmulator}/accounts:signInWithPassword?key=demo-api-key`, {
+    method: 'POST',
+    body: { email: `member-${testId}@hiraya.test`, password: memberPassword, returnSecureToken: true },
+  });
+  assert.equal(memberSignIn.status, 200, `Member sign-in failed: ${JSON.stringify(memberSignIn.data)}`);
+  const memberLink = await request(
+    `${firestoreEmulator}/${documents}/authProfiles/${memberSignIn.data.localId}`,
+    { token: memberSignIn.data.idToken },
+  );
+  assert.equal(memberLink.status, 200, 'Member must be able to read their own auth link.');
+  assert.equal(memberLink.data.fields.profileId.stringValue, created.data.profileId);
+  const memberProfile = await request(
+    `${firestoreEmulator}/${documents}/users/${created.data.profileId}`,
+    { token: memberSignIn.data.idToken },
+  );
+  assert.equal(memberProfile.status, 200, 'Member must be able to open their own profile.');
+  assert.equal(memberProfile.data.fields.role.stringValue, 'student', 'Member must sign in with the provisioned role.');
+
+  // Provisioning runs on the server, so the admin's own session is untouched and the
+  // member appears when the directory is reloaded.
+  const adminLookup = await request(`${authEmulator}/accounts:lookup?key=demo-api-key`, {
+    method: 'POST',
+    body: { idToken: admin.idToken },
+  });
+  assert.equal(adminLookup.status, 200, 'Admin session must remain valid after provisioning.');
+  assert.equal(adminLookup.data.users?.[0]?.localId, admin.localId, 'Admin must still be the signed-in user.');
+  const reloadedDirectory = await request(`${firestoreEmulator}/${documents}/users?pageSize=1000`, {
+    token: admin.idToken,
+  });
+  assert.equal(reloadedDirectory.status, 200, 'Admin must be able to reload the member directory.');
+  assert.ok(
+    reloadedDirectory.data.documents?.some((document) => document.name.endsWith(`/users/${created.data.profileId}`)),
+    'Reloaded member directory must include the new member.',
+  );
+
   const forbidden = await request(`${apiUrl}/api/members`, {
     method: 'POST',
     token: student.idToken,
@@ -257,7 +312,7 @@ try {
   });
   assert.equal(memberRouteAdminAttempt.status, 400, 'Admin accounts must use the separate admin endpoint.');
 
-  console.log('Admin API emulator checks passed: booking access, member linking, duplicate rejection, and restricted admin creation.');
+  console.log('Admin API emulator checks passed: booking access, member linking, member password setup and role sign-in, admin session retained, duplicate rejection, and restricted admin creation.');
 } finally {
   if (api.exitCode === null) {
     api.kill();

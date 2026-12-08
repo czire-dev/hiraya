@@ -1,4 +1,12 @@
 {
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node reminder_worker.mjs --once",
+    "test:reminders": "node --test test_reminders.mjs",
+    "reminders": "node reminder_worker.mjs",
+    "reminders:once": "node reminder_worker.mjs --once"
+  },
   "dependencies": {
     "firebase-admin": "^14.5.1"
   }

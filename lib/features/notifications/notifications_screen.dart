@@ -1,6 +1,9 @@
 // OWNER: Person 6 (Notifications & QA)
 // Use case: "Send notification" (in-app). Notifications are created by the
 // repository whenever a booking changes; this screen just displays them.
+// Upcoming-consultation reminders (in-app fallback channel) are marked with an
+// alarm icon. Firebase: tools/reminder_worker.mjs writes them. Mock: the
+// in-memory repository sends them.
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -39,10 +42,18 @@ class NotificationsScreen extends StatelessWidget {
             separatorBuilder: (context, index) => const Divider(height: 1),
             itemBuilder: (context, index) {
               final n = items[index];
+              final color = n.read
+                  ? Colors.grey
+                  : Theme.of(context).colorScheme.primary;
               return ListTile(
                 leading: Icon(
-                  n.read ? Icons.notifications_none : Icons.notifications_active,
-                  color: n.read ? Colors.grey : Theme.of(context).colorScheme.primary,
+                  n.isReminder
+                      ? (n.read ? Icons.alarm : Icons.alarm_on)
+                      : (n.read
+                            ? Icons.notifications_none
+                            : Icons.notifications_active),
+                  color: color,
+                  semanticLabel: n.isReminder ? 'Reminder' : 'Update',
                 ),
                 title: Text(
                   n.message,
@@ -50,7 +61,11 @@ class NotificationsScreen extends StatelessWidget {
                     fontWeight: n.read ? FontWeight.normal : FontWeight.bold,
                   ),
                 ),
-                subtitle: Text(fmtDateTime(n.createdAt)),
+                subtitle: Text(
+                  n.isReminder
+                      ? 'Upcoming consultation · ${fmtDateTime(n.createdAt)}'
+                      : fmtDateTime(n.createdAt),
+                ),
               );
             },
           ),

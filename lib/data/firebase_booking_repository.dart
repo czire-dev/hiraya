@@ -296,6 +296,10 @@ class FirebaseBookingRepository implements BookingRepository {
       message: m['message'] as String? ?? '',
       createdAt: (m['createdAt'] as Timestamp).toDate(),
       read: m['read'] == true,
+      kind: m['type'] == 'reminder'
+          ? NotificationKind.reminder
+          : NotificationKind.update,
+      bookingId: m['bookingId'] as String?,
     );
   }
 

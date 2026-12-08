@@ -7,6 +7,7 @@ import '../models/app_user.dart';
 import '../models/booking.dart';
 import '../models/booking_attachment.dart';
 import '../models/booking_change_policy.dart';
+import '../models/consultation_reminder.dart';
 import '../models/instructor_availability.dart';
 import '../models/slot.dart';
 import 'availability_publication.dart';
@@ -72,6 +73,7 @@ class InMemoryBookingRepository implements BookingRepository {
   final Map<String, Uint8List> _attachments = {};
   final Map<String, String> _sessionNotes = {};
   final List<AppNotification> _notifications = [];
+  final Set<String> _sentReminders = {};
   final Map<String, InstructorAvailability> _availability = {};
   final _changes = StreamController<void>.broadcast();
   AppUser? _current;
@@ -758,6 +760,62 @@ class InMemoryBookingRepository implements BookingRepository {
     if (slot == null) return 0;
     final queue = queueFor(b.instructorId, slot.start);
     return queue.indexWhere((s) => s.id == slot.id) + 1;
+  }
+
+  // ------------------------------------------------------------ reminders
+
+  /// Mock stand-in for `tools/reminder_worker.mjs`: sends each due reminder
+  /// once per recipient as an in-app notification. Returns how many were sent.
+  /// `main.dart` calls this periodically in mock mode; tests pass [now].
+  int sendDueReminders({DateTime? now, Duration lead = defaultReminderLead}) {
+    final at = now ?? DateTime.now();
+    var sent = 0;
+    for (final plan in planDueReminders(
+      bookings: _bookings,
+      slotById: slotById,
+      now: at,
+      lead: lead,
+    )) {
+      if (!_sentReminders.add(plan.key)) continue;
+      _notifications.add(
+        AppNotification(
+          id: plan.key,
+          userId: plan.userId,
+          message: reminderMessage(
+            otherName: _name(plan.otherUserId),
+            start: plan.slot.start,
+            topic: plan.booking.topic,
+          ),
+          createdAt: at,
+          kind: NotificationKind.reminder,
+          bookingId: plan.booking.id,
+        ),
+      );
+      sent++;
+    }
+    if (sent > 0) _changes.add(null);
+    return sent;
+  }
+
+  /// Demo helper: a confirmed consultation for Ana with Prof. Santos that
+  /// starts [startsIn] from now, so its reminder arrives shortly after launch.
+  Booking seedReminderDemo({
+    Duration startsIn = const Duration(minutes: 61),
+  }) {
+    final start = DateTime.now().add(startsIn);
+    final slot = Slot(
+      id: _nextId('slot_demo_reminder_'),
+      instructorId: 'i2',
+      start: start,
+      end: start.add(const Duration(minutes: 30)),
+    );
+    _slots.add(slot);
+    return _seedBooking(
+      's1',
+      slot.id,
+      'Reminder demo consultation',
+      BookingStatus.confirmed,
+    );
   }
 
   // -------------------------------------------------------- notifications

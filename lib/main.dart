@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -22,13 +24,23 @@ import 'state/app_state.dart';
 
 const _useMock = bool.fromEnvironment('USE_MOCK');
 const _useEmulator = bool.fromEnvironment('USE_FIREBASE_EMULATOR');
+// Mock mode only: seed a confirmed consultation whose reminder arrives ~1 minute after launch.
+const _demoReminder = bool.fromEnvironment('DEMO_REMINDER');
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   final BookingRepository repo;
   if (_useMock) {
-    repo = InMemoryBookingRepository();
+    final mock = InMemoryBookingRepository();
+    if (_demoReminder) mock.seedReminderDemo();
+    // In Firebase mode the trusted worker sends reminders; the mock does it here.
+    mock.sendDueReminders();
+    Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => mock.sendDueReminders(),
+    );
+    repo = mock;
   } else if (_useEmulator) {
     final app = await Firebase.initializeApp(
       name: 'hiraya-emulator',

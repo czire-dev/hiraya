@@ -103,7 +103,9 @@ node test/firebase_auth_emulator_test.mjs --storage
 
 The admin API's emulator integration check provisions only disposable emulator
 accounts and verifies admin booking visibility, non-admin denial, duplicate
-rejection, member linking, and the separate admin-creation endpoint:
+rejection (case-insensitive), member linking, the member setting a password and
+signing in with the provisioned role, the admin staying signed in, and the
+separate admin-creation endpoint. See `docs/admin-members-verification.md`:
 
 ```bash
 npm --prefix tools ci
@@ -152,7 +154,13 @@ same Auth user and Firestore documents there.
   inside a protected dashboard. `me.id` is the existing booking ownership ID.
 - **Administration** starts at `AdminHome` through `RootGate`. `users.role` is
   the trusted role. Administrative writes require a trusted backend.
-- **Reminders** use the profile ID for `notifications.userId`. `me.authUid` is
+- **Reminders** (`feature/consultation-reminders`): a trusted worker
+  (`tools/reminder_worker.mjs`) sends one in-app reminder per participant
+  60 minutes before a confirmed consultation. Cancellation suppresses it and
+  rescheduling uses the new time. Mock mode sends them in-app too; add
+  `--dart-define=DEMO_REMINDER=true` to demo one about a minute after launch.
+  Design, tests and **backend deployment steps**: `docs/consultation-reminders.md`.
+  Reminders use the profile ID for `notifications.userId`. `me.authUid` is
   the linked Firebase UID in Firebase mode. AppState clears the current user on
   sign-out and the Firebase repository cancels listeners and clears scoped data.
 

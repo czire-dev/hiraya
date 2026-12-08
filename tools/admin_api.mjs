@@ -111,7 +111,8 @@ function validateInput(input, role) {
     throw fail(400, 'Provide a name and email address.');
   }
   const name = typeof input.name === 'string' ? input.name.trim() : '';
-  const email = typeof input.email === 'string' ? input.email.trim() : '';
+  // Auth treats emails case-insensitively; normalize so duplicate checks match.
+  const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
   const department = typeof input.department === 'string' ? input.department.trim() : '';
   if (!name || name.length > 120) throw fail(400, 'Name is required and must be 120 characters or fewer.');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {

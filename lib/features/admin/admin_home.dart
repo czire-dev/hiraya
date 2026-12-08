@@ -28,6 +28,62 @@ String _adminApiBaseUrl() {
   return 'http://127.0.0.1:8787';
 }
 
+String? _validateMemberName(String? value) {
+  final name = value?.trim() ?? '';
+  if (name.isEmpty) return 'Enter a name.';
+  if (name.length > 120) return 'Name must be 120 characters or fewer.';
+  return null;
+}
+
+Future<Map<String, dynamic>> _postAdminRequest(
+  FirebaseAuth auth,
+  String endpoint,
+  Map<String, String> payload,
+) async {
+  final user = auth.currentUser;
+  if (user == null) {
+    throw StateError('Your admin session has ended. Sign in again.');
+  }
+  final token = await user.getIdToken();
+  if (token == null) {
+    throw StateError('Could not verify your admin session. Sign in again.');
+  }
+
+  final http.Response response;
+  try {
+    response = await http.post(
+      Uri.parse('${_adminApiBaseUrl()}$endpoint'),
+      headers: {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json',
+      },
+      body: jsonEncode(payload),
+    );
+  } on http.ClientException {
+    throw StateError(
+      'Could not reach the member service at ${_adminApiBaseUrl()}. '
+      'Start tools/admin_api.mjs and, if using Flutter web, set '
+      'CORS_ORIGIN to the app origin.',
+    );
+  }
+
+  final result = jsonDecode(response.body);
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    throw StateError(
+      result is Map<String, dynamic> && result['error'] is String
+          ? result['error'] as String
+          : 'The admin service rejected the request.',
+    );
+  }
+  if (result is! Map<String, dynamic>) {
+    throw StateError('The admin service returned an invalid response.');
+  }
+  return result;
+}
+
+String _adminRequestError(Object error) =>
+    error is StateError ? error.message : 'Could not complete the request.';
+
 class AdminHome extends StatelessWidget {
   const AdminHome({super.key});
 
@@ -173,7 +229,11 @@ class _MembersTab extends StatelessWidget {
                 )
               else
                 for (final member in members)
-                  _MemberCard(profileId: member.id, data: member.data()),
+                  _MemberCard(
+                    auth: auth,
+                    profileId: member.id,
+                    data: member.data(),
+                  ),
             ],
           );
         },
@@ -181,8 +241,13 @@ class _MembersTab extends StatelessWidget {
 }
 
 class _MemberCard extends StatelessWidget {
-  const _MemberCard({required this.profileId, required this.data});
+  const _MemberCard({
+    required this.auth,
+    required this.profileId,
+    required this.data,
+  });
 
+  final FirebaseAuth auth;
   final String profileId;
   final Map<String, dynamic> data;
 
@@ -191,6 +256,9 @@ class _MemberCard extends StatelessWidget {
     final rawRole = data['role'] as String?;
     final role = rawRole == null || rawRole.isEmpty ? 'unknown' : rawRole;
     final active = data['active'] != false;
+    final name = data['name'] as String? ?? '';
+    final label = name.isEmpty ? 'Unnamed member' : name;
+    final department = data['department'] as String? ?? '';
     return Card(
       child: ListTile(
         leading: CircleAvatar(
@@ -198,17 +266,167 @@ class _MemberCard extends StatelessWidget {
             role == 'admin' ? Icons.admin_panel_settings : Icons.person_outline,
           ),
         ),
-        title: Text(data['name'] as String? ?? 'Unnamed member'),
+        title: Text(label),
         subtitle: Text(
           '${role[0].toUpperCase()}${role.substring(1)}'
-          '${(data['department'] as String?)?.isNotEmpty == true ? ' · ${data['department']}' : ''}'
+          '${department.isNotEmpty ? ' · $department' : ''}'
           '\nProfile: $profileId',
         ),
         isThreeLine: true,
-        trailing: Chip(label: Text(active ? 'Active' : 'Inactive')),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Chip(label: Text(active ? 'Active' : 'Inactive')),
+            TextButton(
+              onPressed: () => showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => _EditMemberDialog(
+                  auth: auth,
+                  profileId: profileId,
+                  name: name,
+                  label: label,
+                  department: department,
+                ),
+              ),
+              child: Text('Edit', semanticsLabel: 'Edit $label'),
+            ),
+          ],
+        ),
       ),
     );
   }
+}
+
+class _EditMemberDialog extends StatefulWidget {
+  const _EditMemberDialog({
+    required this.auth,
+    required this.profileId,
+    required this.name,
+    required this.label,
+    required this.department,
+  });
+
+  final FirebaseAuth auth;
+  final String profileId;
+  final String name;
+  final String label;
+  final String department;
+
+  @override
+  State<_EditMemberDialog> createState() => _EditMemberDialogState();
+}
+
+class _EditMemberDialogState extends State<_EditMemberDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final _name = TextEditingController(text: widget.name);
+  late final _department = TextEditingController(text: widget.department);
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _department.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_busy || !_formKey.currentState!.validate()) return;
+
+    final name = _name.text.trim();
+    final department = _department.text.trim();
+    final changes = <String, String>{
+      if (name != widget.name.trim()) 'name': name,
+      if (department != widget.department.trim()) 'department': department,
+    };
+    if (changes.isEmpty) {
+      Navigator.pop(context);
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final result = await _postAdminRequest(
+        widget.auth,
+        '/api/members/update',
+        {'profileId': widget.profileId, ...changes},
+      );
+      if (result['profileId'] != widget.profileId) {
+        throw StateError('The admin service returned an invalid response.');
+      }
+      if (mounted) Navigator.pop(context);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = _adminRequestError(error);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_busy,
+    child: AlertDialog(
+      scrollable: true,
+      title: Text('Edit ${widget.label}'),
+      content: SizedBox(
+        width: 440,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Profile: ${widget.profileId}'),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _name,
+                enabled: !_busy,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(labelText: 'Name'),
+                validator: _validateMemberName,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _department,
+                enabled: !_busy,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                  labelText: 'Department (optional)',
+                ),
+                validator: (value) => (value?.trim().length ?? 0) > 120
+                    ? 'Department must be 120 characters or fewer.'
+                    : null,
+              ),
+              if (_error case final message?) ...[
+                const SizedBox(height: 12),
+                Text(
+                  message,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _busy ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _busy ? null : _save,
+          child: Text(_busy ? 'Saving…' : 'Save'),
+        ),
+      ],
+    ),
+  );
 }
 
 class _ProvisionMemberDialog extends StatefulWidget {
@@ -248,15 +466,6 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
     });
 
     try {
-      final user = widget.auth.currentUser;
-      if (user == null) {
-        throw StateError('Your admin session has ended. Sign in again.');
-      }
-      final token = await user.getIdToken();
-      if (token == null) {
-        throw StateError('Could not verify your admin session. Sign in again.');
-      }
-
       final endpoint = widget.createAdmin ? '/api/admins' : '/api/members';
       final payload = <String, String>{
         'name': _name.text.trim(),
@@ -264,24 +473,8 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
         'department': '',
         if (!widget.createAdmin) 'role': _role,
       };
-      final response = await http.post(
-        Uri.parse('${_adminApiBaseUrl()}$endpoint'),
-        headers: {
-          'Authorization': 'Bearer $token',
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode(payload),
-      );
-      final result = jsonDecode(response.body);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw StateError(
-          result is Map<String, dynamic> && result['error'] is String
-              ? result['error'] as String
-              : 'The admin service rejected the request.',
-        );
-      }
-      if (result is! Map<String, dynamic> ||
-          result['email'] is! String ||
+      final result = await _postAdminRequest(widget.auth, endpoint, payload);
+      if (result['email'] is! String ||
           result['profileId'] is! String ||
           result['emailSent'] is! bool ||
           result['passwordResetLink'] is! String) {
@@ -295,20 +488,9 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
           _emailSent = result['emailSent'] as bool;
         });
       }
-    } on http.ClientException {
-      if (mounted) {
-        setState(
-          () => _error =
-              'Could not reach the member service at ${_adminApiBaseUrl()}. '
-              'Start tools/admin_api.mjs and, if using Flutter web, set '
-              'CORS_ORIGIN to the app origin.',
-        );
-      }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = error.toString().replaceFirst('Bad state: ', ''),
-        );
+        setState(() => _error = _adminRequestError(error));
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -334,10 +516,7 @@ class _ProvisionMemberDialogState extends State<_ProvisionMemberDialog> {
                         enabled: !_busy,
                         textCapitalization: TextCapitalization.words,
                         decoration: const InputDecoration(labelText: 'Name'),
-                        validator: (value) =>
-                            value == null || value.trim().isEmpty
-                            ? 'Enter a name.'
-                            : null,
+                        validator: _validateMemberName,
                       ),
                       const SizedBox(height: 12),
                       TextFormField(

@@ -124,23 +124,71 @@ async function requireActiveAdmin(request) {
   }
 }
 
+function validateName(input) {
+  const name = typeof input === 'string' ? input.trim() : '';
+  if (!name || name.length > 120) throw fail(400, 'Name is required and must be 120 characters or fewer.');
+  return name;
+}
+
+function validateDepartment(department) {
+  const value = department.trim();
+  if (value.length > 120) throw fail(400, 'Department must be 120 characters or fewer.');
+  return value;
+}
+
 function validateInput(input, role) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw fail(400, 'Provide a name and email address.');
   }
-  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  const name = validateName(input.name);
   // Auth treats emails case-insensitively; normalize so duplicate checks match.
   const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
-  const department = typeof input.department === 'string' ? input.department.trim() : '';
-  if (!name || name.length > 120) throw fail(400, 'Name is required and must be 120 characters or fewer.');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
     throw fail(400, 'Enter a valid email address.');
   }
-  if (department.length > 120) throw fail(400, 'Department must be 120 characters or fewer.');
+  const department = validateDepartment(typeof input.department === 'string' ? input.department : '');
   if (role !== 'admin' && !['student', 'instructor'].includes(input.role)) {
     throw fail(400, 'Role must be student or instructor.');
   }
   return { name, email, department, role };
+}
+
+async function updateMember(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw fail(400, 'Provide a profile ID and the fields to update.');
+  }
+  if (Object.keys(input).some((key) => !['profileId', 'name', 'department'].includes(key))) {
+    throw fail(400, 'Only name and department can be updated.');
+  }
+
+  const { profileId } = input;
+  if (typeof profileId !== 'string' || !profileId.trim() || profileId.includes('/') ||
+      profileId === '.' || profileId === '..' || /^__.*__$/.test(profileId) ||
+      Buffer.byteLength(profileId) > 1500) {
+    throw fail(400, 'Provide a valid profile ID.');
+  }
+
+  const requested = {};
+  if (Object.hasOwn(input, 'name')) requested.name = validateName(input.name);
+  if (Object.hasOwn(input, 'department')) {
+    if (typeof input.department !== 'string') throw fail(400, 'Department must be text.');
+    requested.department = validateDepartment(input.department);
+  }
+  if (!Object.keys(requested).length) throw fail(400, 'Provide a name or department to update.');
+
+  const profile = firestore.collection('users').doc(profileId);
+  await firestore.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(profile);
+    if (!snapshot.exists) throw fail(404, 'Member profile not found.');
+
+    const current = snapshot.data();
+    const changes = Object.fromEntries(Object.entries(requested).filter(([key, value]) => {
+      const existing = key === 'department' ? current.department ?? '' : current.name;
+      return existing !== value;
+    }));
+    if (Object.keys(changes).length) transaction.update(profile, changes);
+  });
+  return { profileId };
 }
 
 async function sendSetupEmail(member, passwordResetLink) {
@@ -246,7 +294,7 @@ const server = createServer(async (request, response) => {
       respond(response, 200, { status: 'ok', mailgunConfigured });
       return;
     }
-    if (request.method !== 'POST' || !['/api/members', '/api/admins'].includes(url.pathname)) {
+    if (request.method !== 'POST' || !['/api/members', '/api/admins', '/api/members/update'].includes(url.pathname)) {
       throw fail(404, 'Endpoint not found.');
     }
     if (!request.headers['content-type']?.startsWith('application/json')) {
@@ -255,6 +303,10 @@ const server = createServer(async (request, response) => {
 
     await requireActiveAdmin(request);
     const input = await readJson(request);
+    if (url.pathname === '/api/members/update') {
+      respond(response, 200, await updateMember(input));
+      return;
+    }
     const createAdmin = url.pathname === '/api/admins';
     if (!createAdmin && !['student', 'instructor'].includes(input?.role)) {
       throw fail(400, 'The member endpoint only supports student or instructor roles.');

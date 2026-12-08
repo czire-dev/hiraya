@@ -80,7 +80,6 @@ async function seed(adminUid, studentUid) {
         firestoreWrite('users/instructor-fixture', {
           name: 'Test Instructor',
           role: 'instructor',
-          department: 'Testing',
           active: true,
         }),
         firestoreWrite(`bookings/completed-${testId}`, {
@@ -187,6 +186,56 @@ const api = spawn(process.execPath, [fileURLToPath(new URL('./admin_api.mjs', im
 
 try {
   await waitForServer(`${apiUrl}/health`, api);
+
+  const updateMember = (body, token = admin.idToken) =>
+    request(`${apiUrl}/api/members/update`, { method: 'POST', token, body });
+  const readMember = (profileId) =>
+    request(`${firestoreEmulator}/${documents}/users/${profileId}`, { token: admin.idToken });
+
+  const originalAdmin = await readMember('admin-fixture');
+  const originalStudent = await readMember('student-fixture');
+  assert.equal(originalAdmin.status, 200);
+  assert.equal(originalStudent.status, 200);
+  assert.equal((await updateMember({ profileId: 'student-fixture', name: 'Unauthorized' }, student.idToken)).status, 403);
+  assert.equal((await updateMember({ profileId: 'student-fixture', name: 'Unauthorized' }, null)).status, 401);
+  for (const forbiddenFields of [{ role: 'admin' }, { active: false }, { email: 'changed@hiraya.test' }]) {
+    const response = await updateMember({ profileId: 'student-fixture', name: 'Rejected', ...forbiddenFields });
+    assert.equal(response.status, 400, 'Unsupported fields must reject the whole update.');
+  }
+  for (const invalidFields of [{ name: ' ' }, { name: 'a'.repeat(121) }, { department: null }, { department: 'a'.repeat(121) }]) {
+    assert.equal((await updateMember({ profileId: 'student-fixture', ...invalidFields })).status, 400);
+  }
+  assert.equal((await updateMember({ profileId: 'student-fixture' })).status, 400);
+  assert.equal((await updateMember({ profileId: 'student-fixture/invalid/path', name: 'Invalid' })).status, 400);
+  assert.equal((await updateMember({ profileId: `missing-${testId}`, name: 'Missing' })).status, 404);
+  assert.deepEqual(await readMember('student-fixture'), originalStudent);
+
+  const studentEdit = { profileId: 'student-fixture', department: '  Science  ' };
+  assert.deepEqual(await updateMember(studentEdit), { status: 200, data: { profileId: 'student-fixture' } });
+  const updatedStudent = await readMember('student-fixture');
+  assert.equal(updatedStudent.status, 200);
+  assert.equal(updatedStudent.data.name, originalStudent.data.name);
+  assert.deepEqual(updatedStudent.data.fields, firestoreFields({
+    name: 'Test Student', role: 'student', department: 'Science', active: true,
+  }));
+  assert.deepEqual(await readMember('admin-fixture'), originalAdmin, 'Only the selected profile should change.');
+  assert.equal((await updateMember(studentEdit)).status, 200);
+  assert.deepEqual(await readMember('student-fixture'), updatedStudent, 'Retrying an applied edit must not rewrite it.');
+
+  assert.equal((await updateMember({ profileId: 'admin-fixture', name: '  Updated Admin  ' })).status, 200);
+  assert.deepEqual((await readMember('admin-fixture')).data.fields, firestoreFields({
+    name: 'Updated Admin', role: 'admin', department: 'Testing', active: true,
+  }));
+  const originalInstructor = await readMember('instructor-fixture');
+  assert.equal(originalInstructor.status, 200);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: '' })).status, 200);
+  assert.deepEqual(await readMember('instructor-fixture'), originalInstructor);
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', name: 'Updated Instructor', department: 'Arts' })).status, 200);
+  assert.deepEqual((await readMember('instructor-fixture')).data.fields, firestoreFields({
+    name: 'Updated Instructor', role: 'instructor', department: 'Arts', active: true,
+  }));
+  assert.equal((await updateMember({ profileId: 'instructor-fixture', department: ' ' })).status, 200);
+  assert.equal((await readMember('instructor-fixture')).data.fields.department.stringValue, '');
 
   const completedBooking = await request(
     `${firestoreEmulator}/${documents}/bookings/completed-${testId}`,
@@ -372,7 +421,7 @@ try {
   });
   assert.equal(memberRouteAdminAttempt.status, 400, 'Admin accounts must use the separate admin endpoint.');
 
-  console.log('Admin API emulator checks passed: booking access, member linking, member password setup and role sign-in, admin session retained, duplicate rejection, and restricted admin creation.');
+  console.log('Admin API emulator checks passed: profile edits and access restrictions, booking access, member linking and password setup, admin session retained, duplicate rejection, and restricted admin creation.');
 } finally {
   if (api.exitCode === null) {
     api.kill();

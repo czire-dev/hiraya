@@ -61,7 +61,6 @@ class _SignInScreenState extends State<SignInScreen> {
                 _email,
                 enabled: !_busy,
                 action: TextInputAction.next,
-                onSubmit: _submit,
               ),
               const SizedBox(height: 16),
               TextFormField(
@@ -76,7 +75,6 @@ class _SignInScreenState extends State<SignInScreen> {
                     : null,
                 decoration: InputDecoration(
                   labelText: 'Password',
-                  border: const OutlineInputBorder(),
                   suffixIcon: IconButton(
                     tooltip: _hidden ? 'Show password' : 'Hide password',
                     onPressed: _busy
@@ -100,14 +98,21 @@ class _SignInScreenState extends State<SignInScreen> {
           onPressed: _busy
               ? null
               : () => Navigator.of(context).push<void>(
-                  MaterialPageRoute(
-                    builder: (_) =>
+                  PageRouteBuilder<void>(
+                    transitionDuration: const Duration(milliseconds: 160),
+                    reverseTransitionDuration: const Duration(
+                      milliseconds: 160,
+                    ),
+                    pageBuilder: (_, _, _) =>
                         PasswordResetScreen(email: _email.text.trim()),
+                    transitionsBuilder: (_, animation, _, child) =>
+                        FadeTransition(opacity: animation, child: child),
                   ),
                 ),
           child: const Text('Forgot password?'),
         ),
       ),
+      const SizedBox(height: 8),
       if (_error case final message?) _AuthFeedback(message),
       FilledButton(
         onPressed: _busy ? null : _submit,
@@ -169,6 +174,7 @@ class _ResetPasswordScreenState extends State<PasswordResetScreen> {
   @override
   Widget build(BuildContext context) => _AuthPage(
     title: _sent ? 'Check your email' : 'Reset password',
+    subtitle: _sent ? null : 'Enter your account email to get a reset link.',
     children: [
       if (_sent)
         const Padding(
@@ -194,6 +200,7 @@ class _ResetPasswordScreenState extends State<PasswordResetScreen> {
           child: Text(_busy ? 'Sending…' : 'Send reset link'),
         ),
       ],
+      const SizedBox(height: 8),
       TextButton(
         onPressed: _busy ? null : () => Navigator.of(context).pop(),
         child: Text(widget.returnLabel),
@@ -228,7 +235,7 @@ TextFormField _emailField(
   TextEditingController controller, {
   required bool enabled,
   required TextInputAction action,
-  required VoidCallback onSubmit,
+  VoidCallback? onSubmit,
 }) => TextFormField(
   controller: controller,
   enabled: enabled,
@@ -236,11 +243,8 @@ TextFormField _emailField(
   autofillHints: const [AutofillHints.username, AutofillHints.email],
   autocorrect: false,
   textInputAction: action,
-  onFieldSubmitted: (_) => onSubmit(),
-  decoration: const InputDecoration(
-    labelText: 'Email address',
-    border: OutlineInputBorder(),
-  ),
+  onFieldSubmitted: onSubmit == null ? null : (_) => onSubmit(),
+  decoration: const InputDecoration(labelText: 'Email address'),
   validator: (value) =>
       RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(value?.trim() ?? '')
       ? null
@@ -248,74 +252,125 @@ TextFormField _emailField(
 );
 
 class _AuthPage extends StatelessWidget {
-  const _AuthPage({required this.title, required this.children});
+  const _AuthPage({required this.title, this.subtitle, required this.children});
 
   final String title;
+  final String? subtitle;
   final List<Widget> children;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    const radius = BorderRadius.all(Radius.circular(12));
+    OutlineInputBorder outline(Color color, {double width = 1}) =>
+        OutlineInputBorder(
+          borderRadius: radius,
+          borderSide: BorderSide(color: color, width: width),
+        );
+    final authTheme = theme.copyWith(
+      inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+        border: outline(colors.outline),
+        enabledBorder: outline(colors.outline),
+        focusedBorder: outline(colors.primary, width: 2),
+        errorBorder: outline(colors.error),
+        focusedErrorBorder: outline(colors.error, width: 2),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: 16,
+        ),
+        errorMaxLines: 4,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(0, 48),
+          shape: const RoundedRectangleBorder(borderRadius: radius),
+        ),
+      ),
+    );
     return Scaffold(
       backgroundColor: theme.brightness == Brightness.dark
-          ? theme.colorScheme.surface
+          ? colors.surface
           : const Color(0xFFF1EFFB),
       body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 430),
-            child: ListView(
-              padding: const EdgeInsets.all(24),
-              shrinkWrap: true,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(24),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(24),
-                    gradient: const LinearGradient(
-                      colors: [Color(0xFF2242BB), Color(0xFF475DE5)],
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(
-                        Icons.event_available_rounded,
-                        size: 36,
-                        color: Colors.white,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        'HIRAYA',
-                        style: theme.textTheme.headlineSmall?.copyWith(
-                          color: Colors.white,
-                        ),
-                      ),
-                      const Text(
-                        'Student Consultation',
-                        style: TextStyle(color: Colors.white),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-                Card(
-                  margin: EdgeInsets.zero,
-                  color: theme.colorScheme.surface,
-                  child: Padding(
-                    padding: const EdgeInsets.all(20),
+        child: Theme(
+          data: authTheme,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // Use the viewport rather than the form height to anchor both pages.
+              final top = ((constraints.maxHeight - 410) / 2)
+                  .clamp(24.0, 200.0)
+                  .toDouble();
+              return SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(24, top, 24, 24),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 400),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Text(title, style: theme.textTheme.headlineSmall),
+                        Row(
+                          children: [
+                            const DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Color(0xFF384BC2),
+                                borderRadius: radius,
+                              ),
+                              child: SizedBox.square(
+                                dimension: 44,
+                                child: Icon(
+                                  Icons.event_available_rounded,
+                                  size: 24,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'HIRAYA',
+                                    style: theme.textTheme.titleMedium
+                                        ?.copyWith(letterSpacing: 1.2),
+                                  ),
+                                  Text(
+                                    'Student Consultation',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 24),
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            title,
+                            style: theme.textTheme.headlineSmall,
+                          ),
+                        ),
+                        if (subtitle case final instruction?) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            instruction,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 20),
                         ...children,
                       ],
                     ),
                   ),
                 ),
-              ],
-            ),
+              );
+            },
           ),
         ),
       ),

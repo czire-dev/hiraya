@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cert, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 
 const toolsDirectory = dirname(fileURLToPath(import.meta.url));
 const serviceAccountPath = resolve(
@@ -41,6 +41,7 @@ initializeApp(appOptions);
 
 const auth = getAuth();
 const firestore = getFirestore();
+const statusChangesInProgress = new Set();
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? '127.0.0.1';
 const allowedOrigin = process.env.CORS_ORIGIN;
@@ -119,28 +120,181 @@ async function requireActiveAdmin(request) {
     throw fail(403, 'This account does not have an active administrator profile.');
   }
   const profile = await firestore.collection('users').doc(profileId).get();
+  checkActiveAdminProfile(profile);
+  return { uid: identity.uid, profile: profile.ref };
+}
+
+function checkActiveAdminProfile(profile) {
   if (profile.data()?.role !== 'admin' || profile.data()?.active !== true) {
     throw fail(403, 'This action is restricted to active administrators.');
   }
+}
+
+function validateProfileId(profileId) {
+  if (typeof profileId !== 'string' || !profileId.trim() || profileId.includes('/') ||
+      profileId === '.' || profileId === '..' || /^__.*__$/.test(profileId) ||
+      Buffer.byteLength(profileId) > 1500) {
+    throw fail(400, 'Provide a valid profile ID.');
+  }
+  return profileId;
+}
+
+function validateName(input) {
+  const name = typeof input === 'string' ? input.trim() : '';
+  if (!name || name.length > 120) throw fail(400, 'Name is required and must be 120 characters or fewer.');
+  return name;
+}
+
+const memberDepartments = new Map([
+  ['student', [
+    'BS in Computer Science (BSCS)',
+    'BS in Information Technology (BSIT)',
+    'BS in Computer Engineering (BSCpE)',
+    'BS in Business Administration (BSBA)',
+    'BS in Accounting Information System (BSAIS)',
+    'BS in Accountancy (BSA)',
+    'BS in Hospitality Management (BSHM)',
+    'BS in Tourism Management (BSTM)',
+    'Bachelor of Multimedia Arts (BMMA)',
+    'BA in Communication (BACOMM)',
+  ]],
+  ['instructor', ['IT Department', 'Business & Accountancy', 'Hospitality & Tourism', 'Arts & Sciences']],
+  ['admin', ['Administration']],
+]);
+
+function normalizeDepartment(value) {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function recognizedDepartment(role, stored) {
+  if (typeof stored !== 'string') return undefined;
+  const value = normalizeDepartment(stored);
+  return (memberDepartments.get(role) ?? []).find((choice) => {
+    const normalized = normalizeDepartment(choice);
+    if (value === normalized) return true;
+    if (role !== 'student') return false;
+
+    const [title, suffix] = normalized.split(' (');
+    const abbreviation = suffix.slice(0, -1);
+    const legacyTitle = title.replace(' in ', ' ');
+    return [title, legacyTitle, abbreviation, `${legacyTitle} (${abbreviation})`].includes(value);
+  });
+}
+
+function validateDepartment(role, department) {
+  if (!memberDepartments.get(role)?.includes(department)) {
+    throw fail(400, role === 'student'
+      ? 'Choose a valid student program.'
+      : 'Choose a valid department for this role.');
+  }
+  return department;
 }
 
 function validateInput(input, role) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw fail(400, 'Provide a name and email address.');
   }
-  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  const name = validateName(input.name);
   // Auth treats emails case-insensitively; normalize so duplicate checks match.
   const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
-  const department = typeof input.department === 'string' ? input.department.trim() : '';
-  if (!name || name.length > 120) throw fail(400, 'Name is required and must be 120 characters or fewer.');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
     throw fail(400, 'Enter a valid email address.');
   }
-  if (department.length > 120) throw fail(400, 'Department must be 120 characters or fewer.');
   if (role !== 'admin' && !['student', 'instructor'].includes(input.role)) {
     throw fail(400, 'Role must be student or instructor.');
   }
+  const department = validateDepartment(role, input.department);
   return { name, email, department, role };
+}
+
+async function updateMember(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw fail(400, 'Provide a profile ID and the fields to update.');
+  }
+  if (Object.keys(input).some((key) => !['profileId', 'name', 'department'].includes(key))) {
+    throw fail(400, 'Only name and department can be updated.');
+  }
+
+  const profileId = validateProfileId(input.profileId);
+
+  const name = Object.hasOwn(input, 'name') ? validateName(input.name) : undefined;
+  const hasDepartment = Object.hasOwn(input, 'department');
+  if (name === undefined && !hasDepartment) {
+    throw fail(400, 'Provide a name or department to update.');
+  }
+
+  const profile = firestore.collection('users').doc(profileId);
+  await firestore.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(profile);
+    if (!snapshot.exists) throw fail(404, 'Member profile not found.');
+
+    const current = snapshot.data();
+    const department = validateDepartment(current.role, hasDepartment
+      ? input.department
+      : recognizedDepartment(current.role, current.department));
+    const changes = {};
+    if (name !== undefined && name !== current.name) changes.name = name;
+    if (hasDepartment && department !== current.department) changes.department = department;
+    if (Object.keys(changes).length) transaction.update(profile, changes);
+  });
+  return { profileId };
+}
+
+async function changeMemberStatus(input, caller, action) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some((key) => key !== 'profileId')) {
+    throw fail(400, 'Provide only the member profile ID.');
+  }
+  const profileId = validateProfileId(input.profileId);
+  const restoring = action === 'restore';
+  const profile = firestore.collection('users').doc(profileId);
+  if (!restoring && profileId === caller.profile.id) {
+    throw fail(403, 'You cannot deactivate your own administrator account. At least one active administrator must remain.');
+  }
+  if (statusChangesInProgress.has(profileId)) {
+    throw fail(409, 'An account status change is already in progress. Try again shortly.');
+  }
+
+  statusChangesInProgress.add(profileId);
+  try {
+    const uid = await firestore.runTransaction(async (transaction) => {
+      // Read the caller in the same transaction that makes the target inactive.
+      // This leaves an active admin even if two admins try to deactivate each other.
+      checkActiveAdminProfile(await transaction.get(caller.profile));
+      const target = (await transaction.get(profile)).data();
+      if (!target) throw fail(404, 'Member profile not found.');
+      if (!['admin', 'student', 'instructor'].includes(target.role)) {
+        throw fail(409, 'This profile has an unsupported role.');
+      }
+      if (target.accountStatusChange && target.accountStatusChange !== action) {
+        throw fail(409, 'Retry the pending account status change before starting another.');
+      }
+
+      const links = await transaction.get(
+        firestore.collection('authProfiles').where('profileId', '==', profileId).limit(2),
+      );
+      if (links.size !== 1) {
+        throw fail(409, 'This profile must have exactly one linked sign-in account.');
+      }
+      const uid = links.docs[0].id;
+      if (!restoring && uid === caller.uid) {
+        throw fail(403, 'You cannot deactivate your own administrator account.');
+      }
+      if (restoring && target.active !== false && !target.accountStatusChange) return null;
+      // The profile denies protected access before Auth is disabled and stays
+      // inactive until Auth is re-enabled. A retry resumes the recorded action.
+      transaction.update(profile, { active: false, accountStatusChange: action });
+      return uid;
+    });
+
+    if (uid !== null) {
+      await auth.updateUser(uid, { disabled: !restoring });
+      await profile.update({ active: restoring, accountStatusChange: FieldValue.delete() });
+    }
+    return { profileId, active: restoring };
+  } finally {
+    statusChangesInProgress.delete(profileId);
+  }
 }
 
 async function sendSetupEmail(member, passwordResetLink) {
@@ -246,15 +400,27 @@ const server = createServer(async (request, response) => {
       respond(response, 200, { status: 'ok', mailgunConfigured });
       return;
     }
-    if (request.method !== 'POST' || !['/api/members', '/api/admins'].includes(url.pathname)) {
+    if (request.method !== 'POST' || ![
+      '/api/members', '/api/admins', '/api/members/update',
+      '/api/members/deactivate', '/api/members/restore',
+    ].includes(url.pathname)) {
       throw fail(404, 'Endpoint not found.');
     }
     if (!request.headers['content-type']?.startsWith('application/json')) {
       throw fail(415, 'Content-Type must be application/json.');
     }
 
-    await requireActiveAdmin(request);
+    const caller = await requireActiveAdmin(request);
     const input = await readJson(request);
+    if (url.pathname === '/api/members/update') {
+      respond(response, 200, await updateMember(input));
+      return;
+    }
+    if (url.pathname === '/api/members/deactivate' || url.pathname === '/api/members/restore') {
+      const action = url.pathname === '/api/members/restore' ? 'restore' : 'deactivate';
+      respond(response, 200, await changeMemberStatus(input, caller, action));
+      return;
+    }
     const createAdmin = url.pathname === '/api/admins';
     if (!createAdmin && !['student', 'instructor'].includes(input?.role)) {
       throw fail(400, 'The member endpoint only supports student or instructor roles.');

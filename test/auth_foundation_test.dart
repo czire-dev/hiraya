@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiraya/data/booking_repository.dart';
 import 'package:hiraya/data/in_memory_booking_repository.dart';
@@ -37,6 +38,142 @@ void main() {
   }
 
   setUp(() => repo = _AuthRepository());
+
+  void setViewport(WidgetTester tester, Size size) {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = size;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+  }
+
+  for (final (device, size) in [
+    ('phone', const Size(360, 640)),
+    ('desktop', const Size(1280, 800)),
+  ]) {
+    testWidgets('auth pages align and keep the same header on $device', (
+      tester,
+    ) async {
+      setViewport(tester, size);
+      await launch(tester);
+      final icon = find.byIcon(Icons.event_available_rounded);
+      final brand = tester.getTopLeft(find.text('HIRAYA'));
+      final heading = tester.getTopLeft(find.text('Sign in').first);
+      final emailBounds = tester.getRect(email);
+      final buttonBounds = tester.getRect(submit);
+      final columnWidth = size.width < 448 ? size.width - 48 : 400.0;
+      expect(emailBounds.width, columnWidth);
+      expect(heading.dx, (size.width - columnWidth) / 2);
+      expect(emailBounds.left, heading.dx);
+      expect(tester.getCenter(icon).dx - 22, heading.dx);
+      expect(buttonBounds.left, heading.dx);
+      expect(buttonBounds.width, columnWidth);
+      expect(buttonBounds.height, greaterThanOrEqualTo(48));
+      expect(tester.getTopLeft(password).dy - emailBounds.bottom, 16);
+      expect(
+        tester.getRect(find.text('Forgot password?')).center.dx,
+        greaterThan(emailBounds.center.dx),
+      );
+
+      await tester.tap(find.text('Forgot password?'));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('HIRAYA')), brand);
+      expect(tester.getTopLeft(find.text('Reset password')), heading);
+      expect(tester.getTopLeft(email).dx, heading.dx);
+      final resetButton = find.widgetWithText(FilledButton, 'Send reset link');
+      expect(tester.getRect(resetButton).width, columnWidth);
+      expect(tester.getRect(resetButton).left, heading.dx);
+      expect(tester.getRect(resetButton).height, greaterThanOrEqualTo(48));
+      expect(
+        find.text('Enter your account email to get a reset link.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Back to sign in'));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('Sign in').first), heading);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'Tab focuses Password with an outline and labels remain after typing',
+    (tester) async {
+      await launch(tester);
+      await tester.enterText(email, 'person@example.test');
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      final decorator = tester.widget<InputDecorator>(
+        find.descendant(of: password, matching: find.byType(InputDecorator)),
+      );
+      expect(decorator.isFocused, isTrue);
+      final focusedBorder =
+          decorator.decoration.focusedBorder! as OutlineInputBorder;
+      expect(focusedBorder.borderSide.width, 2);
+      expect(
+        focusedBorder.borderSide.color,
+        Theme.of(tester.element(password)).colorScheme.primary,
+      );
+      final button = tester.widget<FilledButton>(submit);
+      final buttonShape =
+          FilledButtonTheme.of(tester.element(submit)).style!.shape!.resolve({})
+              as RoundedRectangleBorder;
+      expect(buttonShape.borderRadius, focusedBorder.borderRadius);
+      expect(button.onPressed, isNotNull);
+      await tester.enterText(password, 'example password');
+      expect(find.text('Email address'), findsOneWidget);
+      expect(find.text('Password'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'long auth errors wrap and actions remain reachable with the keyboard open',
+    (tester) async {
+      const message =
+          'Your request could not be completed because the service '
+          'is temporarily unavailable. Check your internet connection, then '
+          'return to this form and try again in a few moments.';
+      setViewport(tester, const Size(360, 480));
+      await launch(tester);
+      await fill(tester);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+
+      Future<void> expectVisibleFeedback(Finder action) async {
+        final feedback = find.text(message);
+        await tester.ensureVisible(feedback);
+        await tester.pumpAndSettle();
+        final bounds = tester.getRect(feedback);
+        expect(bounds.height, greaterThan(40));
+        expect(bounds.width, lessThanOrEqualTo(312));
+        expect(bounds.top, greaterThanOrEqualTo(0));
+        expect(bounds.bottom, lessThanOrEqualTo(240));
+        await tester.ensureVisible(action);
+        await tester.pumpAndSettle();
+        expect(action.hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      repo.signIns.single.completeError(AuthFailure(message));
+      await tester.pumpAndSettle();
+      await expectVisibleFeedback(submit);
+
+      final forgotPassword = find.text('Forgot password?');
+      await tester.ensureVisible(forgotPassword);
+      await tester.tap(forgotPassword);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextFormField>(email).controller!.text,
+        'person@example.test',
+      );
+      final resetButton = find.widgetWithText(FilledButton, 'Send reset link');
+      await tester.ensureVisible(resetButton);
+      await tester.tap(resetButton);
+      repo.resets.single.completeError(AuthFailure(message));
+      await tester.pumpAndSettle();
+      await expectVisibleFeedback(resetButton);
+    },
+  );
 
   testWidgets('Enter starts one sign-in and failure preserves the email', (
     tester,
